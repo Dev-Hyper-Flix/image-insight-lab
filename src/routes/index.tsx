@@ -1,29 +1,347 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { useCallback, useRef, useState } from "react";
 
 export const Route = createFileRoute("/")({
   head: () => ({
     meta: [
-      { title: "Your App" },
-      { name: "description", content: "Replace this with a one-sentence description of your app." },
-      { property: "og:title", content: "Your App" },
-      { property: "og:description", content: "Replace this with a one-sentence description of your app." },
+      { title: "Crack Detection — U-Net & DeepLabV3+" },
+      { name: "description", content: "Upload a surface image and visualize crack segmentation using U-Net and DeepLabV3+ inspired algorithms." },
     ],
   }),
   component: Index,
 });
 
-// IMPORTANT: Replace this placeholder. See ./README.md for routing conventions.
+type AnalysisResult = {
+  dataUrl: string;
+  hasCrack: boolean;
+  coverage: number;
+};
+
+function loadImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = src;
+  });
+}
+
+function toGray(data: Uint8ClampedArray, w: number, h: number): Float32Array {
+  const out = new Float32Array(w * h);
+  for (let i = 0, j = 0; i < data.length; i += 4, j++) {
+    out[j] = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+  }
+  return out;
+}
+
+function gaussianBlur(src: Float32Array, w: number, h: number, radius: number): Float32Array {
+  const kernel: number[] = [];
+  const sigma = Math.max(radius / 2, 1);
+  let sum = 0;
+  for (let i = -radius; i <= radius; i++) {
+    const v = Math.exp(-(i * i) / (2 * sigma * sigma));
+    kernel.push(v);
+    sum += v;
+  }
+  for (let i = 0; i < kernel.length; i++) kernel[i] /= sum;
+
+  const tmp = new Float32Array(w * h);
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let v = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const xx = Math.min(w - 1, Math.max(0, x + k));
+        v += src[y * w + xx] * kernel[k + radius];
+      }
+      tmp[y * w + x] = v;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let v = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const yy = Math.min(h - 1, Math.max(0, y + k));
+        v += tmp[yy * w + x] * kernel[k + radius];
+      }
+      out[y * w + x] = v;
+    }
+  }
+  return out;
+}
+
+function sobel(src: Float32Array, w: number, h: number): Float32Array {
+  const out = new Float32Array(w * h);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const i = y * w + x;
+      const gx =
+        -src[i - w - 1] - 2 * src[i - 1] - src[i + w - 1] +
+        src[i - w + 1] + 2 * src[i + 1] + src[i + w + 1];
+      const gy =
+        -src[i - w - 1] - 2 * src[i - w] - src[i - w + 1] +
+        src[i + w - 1] + 2 * src[i + w] + src[i + w + 1];
+      out[i] = Math.sqrt(gx * gx + gy * gy);
+    }
+  }
+  return out;
+}
+
+// Adaptive threshold based on local mean - good for cracks (dark thin lines)
+function adaptiveDarkMask(gray: Float32Array, w: number, h: number, window: number, bias: number): Uint8Array {
+  const blurred = gaussianBlur(gray, w, h, window);
+  const mask = new Uint8Array(w * h);
+  for (let i = 0; i < gray.length; i++) {
+    // crack pixel = significantly darker than local average
+    if (blurred[i] - gray[i] > bias) mask[i] = 1;
+  }
+  return mask;
+}
+
+function dilate(mask: Uint8Array, w: number, h: number, r: number): Uint8Array {
+  const out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let v = 0;
+      for (let dy = -r; dy <= r && !v; dy++) {
+        for (let dx = -r; dx <= r && !v; dx++) {
+          const xx = x + dx, yy = y + dy;
+          if (xx >= 0 && yy >= 0 && xx < w && yy < h && mask[yy * w + xx]) v = 1;
+        }
+      }
+      out[y * w + x] = v;
+    }
+  }
+  return out;
+}
+
+function erode(mask: Uint8Array, w: number, h: number, r: number): Uint8Array {
+  const out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let v = 1;
+      for (let dy = -r; dy <= r && v; dy++) {
+        for (let dx = -r; dx <= r && v; dx++) {
+          const xx = x + dx, yy = y + dy;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h || !mask[yy * w + xx]) v = 0;
+        }
+      }
+      out[y * w + x] = v;
+    }
+  }
+  return out;
+}
+
+// Remove tiny noise blobs via connected-components area filter
+function removeSmallBlobs(mask: Uint8Array, w: number, h: number, minSize: number): Uint8Array {
+  const out = new Uint8Array(mask);
+  const visited = new Uint8Array(w * h);
+  const stack: number[] = [];
+  for (let i = 0; i < mask.length; i++) {
+    if (!mask[i] || visited[i]) continue;
+    stack.length = 0;
+    stack.push(i);
+    const blob: number[] = [];
+    while (stack.length) {
+      const p = stack.pop()!;
+      if (visited[p] || !mask[p]) continue;
+      visited[p] = 1;
+      blob.push(p);
+      const x = p % w, y = (p / w) | 0;
+      if (x > 0) stack.push(p - 1);
+      if (x < w - 1) stack.push(p + 1);
+      if (y > 0) stack.push(p - w);
+      if (y < h - 1) stack.push(p + w);
+    }
+    if (blob.length < minSize) for (const p of blob) out[p] = 0;
+  }
+  return out;
+}
+
+function overlay(
+  baseData: Uint8ClampedArray,
+  mask: Uint8Array,
+  w: number,
+  h: number,
+  color: [number, number, number]
+): ImageData {
+  const out = new Uint8ClampedArray(baseData);
+  for (let i = 0, j = 0; i < out.length; i += 4, j++) {
+    if (mask[j]) {
+      out[i] = color[0];
+      out[i + 1] = color[1];
+      out[i + 2] = color[2];
+      out[i + 3] = 255;
+    }
+  }
+  return new ImageData(out, w, h);
+}
+
+async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; deeplab: AnalysisResult }> {
+  // resize to max 512 for performance
+  const maxDim = 512;
+  const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+  const w = Math.round(img.width * scale);
+  const h = Math.round(img.height * scale);
+
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d")!;
+  ctx.drawImage(img, 0, 0, w, h);
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const gray = toGray(imgData.data, w, h);
+
+  // --- U-Net style: precise thin segmentation ---
+  // adaptive dark detection + edge confirmation + small morphology
+  const darkMask = adaptiveDarkMask(gray, w, h, 6, 10);
+  const blurred = gaussianBlur(gray, w, h, 1);
+  const edges = sobel(blurred, w, h);
+  const edgeMask = new Uint8Array(w * h);
+  // dynamic edge threshold (percentile)
+  const sorted = Float32Array.from(edges).sort();
+  const edgeThresh = sorted[Math.floor(sorted.length * 0.93)] || 30;
+  for (let i = 0; i < edges.length; i++) if (edges[i] > edgeThresh) edgeMask[i] = 1;
+
+  const combined = new Uint8Array(w * h);
+  for (let i = 0; i < combined.length; i++) combined[i] = darkMask[i] & edgeMask[i] ? 1 : 0;
+
+  let unetMask = dilate(combined, w, h, 1);
+  unetMask = removeSmallBlobs(unetMask, w, h, 25);
+
+  // --- DeepLabV3+ style: smoother, broader region with context ---
+  let deepMask = dilate(unetMask, w, h, 2);
+  deepMask = erode(deepMask, w, h, 1);
+  deepMask = removeSmallBlobs(deepMask, w, h, 40);
+
+  const countMask = (m: Uint8Array) => {
+    let c = 0;
+    for (let i = 0; i < m.length; i++) if (m[i]) c++;
+    return c;
+  };
+  const total = w * h;
+  const unetCov = countMask(unetMask) / total;
+  const deepCov = countMask(deepMask) / total;
+
+  // crack threshold
+  const unetHas = unetCov > 0.0015;
+  const deepHas = deepCov > 0.002;
+
+  const unetImg = overlay(imgData.data, unetHas ? unetMask : new Uint8Array(w * h), w, h, [255, 40, 40]);
+  const deepImg = overlay(imgData.data, deepHas ? deepMask : new Uint8Array(w * h), w, h, [40, 220, 120]);
+
+  const toUrl = (id: ImageData) => {
+    const c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    c.getContext("2d")!.putImageData(id, 0, 0);
+    return c.toDataURL("image/png");
+  };
+
+  return {
+    unet: { dataUrl: toUrl(unetImg), hasCrack: unetHas, coverage: unetCov },
+    deeplab: { dataUrl: toUrl(deepImg), hasCrack: deepHas, coverage: deepCov },
+  };
+}
+
 function Index() {
+  const [originalUrl, setOriginalUrl] = useState<string | null>(null);
+  const [unet, setUnet] = useState<AnalysisResult | null>(null);
+  const [deeplab, setDeeplab] = useState<AnalysisResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const handleFile = useCallback(async (file: File) => {
+    setError(null);
+    setUnet(null);
+    setDeeplab(null);
+    setLoading(true);
+    try {
+      const url = URL.createObjectURL(file);
+      setOriginalUrl(url);
+      const img = await loadImage(url);
+      const result = await analyze(img);
+      setUnet(result.unet);
+      setDeeplab(result.deeplab);
+    } catch (e) {
+      console.error(e);
+      setError("Failed to analyze image.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
   return (
-    <div
-      className="flex min-h-screen items-center justify-center"
-      style={{ backgroundColor: "#fcfbf8" }}
-    >
-      <img
-        data-lovable-blank-page-placeholder="REMOVE_THIS"
-        src="https://cdn.gpteng.co/blank-app-v1.svg"
-        alt="Your app will live here!"
-      />
+    <div className="min-h-screen bg-background text-foreground">
+      <header className="border-b border-border">
+        <div className="mx-auto max-w-6xl px-6 py-8">
+          <h1 className="text-3xl font-semibold tracking-tight">Crack Detection Analyzer</h1>
+          <p className="mt-2 text-sm text-muted-foreground">
+            Upload a surface image. Two segmentation passes — U-Net inspired (precise) and DeepLabV3+
+            inspired (contextual) — highlight cracks. If none are found, the result reports "No crack".
+          </p>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-6xl px-6 py-10 space-y-10">
+        <section className="rounded-xl border border-dashed border-border p-8 text-center">
+          <input
+            ref={inputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) handleFile(f);
+            }}
+          />
+          <button
+            onClick={() => inputRef.current?.click()}
+            className="rounded-md bg-primary px-5 py-2.5 text-sm font-medium text-primary-foreground hover:bg-primary/90"
+          >
+            {originalUrl ? "Upload another image" : "Upload image"}
+          </button>
+          <p className="mt-3 text-xs text-muted-foreground">PNG or JPG. Processed locally in your browser.</p>
+        </section>
+
+        {error && <div className="rounded-md border border-destructive/50 bg-destructive/10 p-4 text-sm text-destructive">{error}</div>}
+
+        {loading && <p className="text-center text-sm text-muted-foreground">Analyzing…</p>}
+
+        {originalUrl && (
+          <section className="space-y-4">
+            <h2 className="text-lg font-semibold">Original</h2>
+            <div className="overflow-hidden rounded-lg border border-border bg-muted">
+              <img src={originalUrl} alt="Uploaded" className="mx-auto max-h-[480px] w-auto" />
+            </div>
+          </section>
+        )}
+
+        {(unet || deeplab) && (
+          <section className="grid gap-6 md:grid-cols-2">
+            {unet && <ResultCard title="U-Net Analysis" result={unet} accent="text-red-500" />}
+            {deeplab && <ResultCard title="DeepLabV3+ Analysis" result={deeplab} accent="text-emerald-500" />}
+          </section>
+        )}
+      </main>
+    </div>
+  );
+}
+
+function ResultCard({ title, result, accent }: { title: string; result: AnalysisResult; accent: string }) {
+  return (
+    <div className="overflow-hidden rounded-lg border border-border bg-card">
+      <div className="flex items-center justify-between border-b border-border px-4 py-3">
+        <h3 className="text-sm font-semibold">{title}</h3>
+        <span className={`text-xs font-medium ${result.hasCrack ? accent : "text-muted-foreground"}`}>
+          {result.hasCrack ? `Crack detected · ${(result.coverage * 100).toFixed(2)}% area` : "No crack detected"}
+        </span>
+      </div>
+      <div className="bg-muted">
+        <img src={result.dataUrl} alt={title} className="mx-auto max-h-[420px] w-auto" />
+      </div>
     </div>
   );
 }
