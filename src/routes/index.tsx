@@ -306,36 +306,39 @@ async function analyze(
   const imgData = ctx.getImageData(0, 0, w, h);
   const gray = toGray(imgData.data, w, h);
 
-  // Stricter dark mask: larger window, higher bias → only clearly darker pixels.
-  const darkMask = adaptiveDarkMask(gray, w, h, 9, 18);
+  // Multi-scale Frangi ridge map — responds to thin dark line structures.
+  const vessel = frangiMultiscale(gray, w, h, [1, 1.6, 2.4, 3.2]);
 
-  const blurred = gaussianBlur(gray, w, h, 1);
-  const edges = sobel(blurred, w, h);
-  // Higher percentile = stricter edge threshold
-  const sorted = Float32Array.from(edges).sort();
-  const edgeThresh = sorted[Math.floor(sorted.length * 0.97)] || 40;
-  const edgeMask = new Uint8Array(w * h);
-  for (let i = 0; i < edges.length; i++) if (edges[i] > edgeThresh) edgeMask[i] = 1;
+  // Normalize to [0,1]
+  let vmax = 0;
+  for (let i = 0; i < vessel.length; i++) if (vessel[i] > vmax) vmax = vessel[i];
+  if (vmax > 0) for (let i = 0; i < vessel.length; i++) vessel[i] /= vmax;
 
-  // Require BOTH dark and strong edge → suppresses random texture / shading
-  const combined = new Uint8Array(w * h);
-  for (let i = 0; i < combined.length; i++) combined[i] = darkMask[i] & edgeMask[i] ? 1 : 0;
+  // Data-driven thresholds with absolute floor → smooth surfaces stay empty.
+  const nonzero: number[] = [];
+  for (let i = 0; i < vessel.length; i++) if (vessel[i] > 0.02) nonzero.push(vessel[i]);
+  nonzero.sort((a, b) => a - b);
+  const pick = (p: number) =>
+    nonzero.length ? nonzero[Math.min(nonzero.length - 1, Math.floor(nonzero.length * p))] : 1;
+  const highT = Math.max(0.30, pick(0.93));
+  const lowT = Math.max(0.16, pick(0.78));
 
-  // U-Net: thin, elongation-filtered
-  const unetSeed = dilate(combined, w, h, 1);
-  const unetFiltered = filterCrackLikeBlobs(unetSeed, w, h, 40, 3.0);
+  const ridgeMask = hysteresis(vessel, w, h, highT, lowT);
 
-  // DeepLabV3+: slightly broader context, same elongation gate
+  // U-Net: thin, precise
+  const unetFiltered = filterCrackLikeBlobs(ridgeMask, w, h, 50, 3.5);
+
+  // DeepLabV3+: slightly broader contextual region
   const deepSeed = erode(dilate(unetFiltered.mask, w, h, 2), w, h, 1);
-  const deepFiltered = filterCrackLikeBlobs(deepSeed, w, h, 60, 2.5);
+  const deepFiltered = filterCrackLikeBlobs(deepSeed, w, h, 70, 2.8);
 
   const total = w * h;
   const unetCov = unetFiltered.totalPixels / total;
   const deepCov = deepFiltered.totalPixels / total;
 
-  // Decision = enough coverage AND at least one strongly elongated structure
-  const unetHas = unetCov > 0.0012 && unetFiltered.bestElongation > 3.5;
-  const deepHas = deepCov > 0.0018 && deepFiltered.bestElongation > 3.0;
+  const unetHas = unetCov > 0.0012 && unetFiltered.bestElongation > 3.8;
+  const deepHas = deepCov > 0.0018 && deepFiltered.bestElongation > 3.2;
+
 
   const unetMask = unetHas ? unetFiltered.mask : new Uint8Array(w * h);
   const deepMask = deepHas ? deepFiltered.mask : new Uint8Array(w * h);
