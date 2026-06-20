@@ -5,11 +5,7 @@ export const Route = createFileRoute("/")({
   head: () => ({
     meta: [
       { title: "Crack Detection — U-Net & DeepLabV3+" },
-      {
-        name: "description",
-        content:
-          "Upload a surface image and visualize crack segmentation using U-Net and DeepLabV3+ inspired algorithms.",
-      },
+      { name: "description", content: "Upload a surface image and visualize crack segmentation using U-Net and DeepLabV3+ inspired algorithms." },
     ],
   }),
   component: Index,
@@ -19,7 +15,6 @@ type AnalysisResult = {
   dataUrl: string;
   hasCrack: boolean;
   coverage: number;
-  confidence: number;
 };
 
 function loadImage(src: string): Promise<HTMLImageElement> {
@@ -93,16 +88,12 @@ function sobel(src: Float32Array, w: number, h: number): Float32Array {
   return out;
 }
 
-function adaptiveDarkMask(
-  gray: Float32Array,
-  w: number,
-  h: number,
-  window: number,
-  bias: number,
-): Uint8Array {
+// Adaptive threshold based on local mean - good for cracks (dark thin lines)
+function adaptiveDarkMask(gray: Float32Array, w: number, h: number, window: number, bias: number): Uint8Array {
   const blurred = gaussianBlur(gray, w, h, window);
   const mask = new Uint8Array(w * h);
   for (let i = 0; i < gray.length; i++) {
+    // crack pixel = significantly darker than local average
     if (blurred[i] - gray[i] > bias) mask[i] = 1;
   }
   return mask;
@@ -142,21 +133,11 @@ function erode(mask: Uint8Array, w: number, h: number, r: number): Uint8Array {
   return out;
 }
 
-// Keep only elongated, crack-like blobs. Uses PCA eigenvalues to compute
-// elongation = sqrt(lambda1/lambda2). Compact blobs (noise, texture) drop out.
-function filterCrackLikeBlobs(
-  mask: Uint8Array,
-  w: number,
-  h: number,
-  minSize: number,
-  minElongation: number,
-): { mask: Uint8Array; totalPixels: number; bestElongation: number } {
-  const out = new Uint8Array(mask.length);
+// Remove tiny noise blobs via connected-components area filter
+function removeSmallBlobs(mask: Uint8Array, w: number, h: number, minSize: number): Uint8Array {
+  const out = new Uint8Array(mask);
   const visited = new Uint8Array(w * h);
   const stack: number[] = [];
-  let totalPixels = 0;
-  let bestElongation = 0;
-
   for (let i = 0; i < mask.length; i++) {
     if (!mask[i] || visited[i]) continue;
     stack.length = 0;
@@ -173,32 +154,9 @@ function filterCrackLikeBlobs(
       if (y > 0) stack.push(p - w);
       if (y < h - 1) stack.push(p + w);
     }
-    if (blob.length < minSize) continue;
-
-    // PCA for elongation
-    let sx = 0, sy = 0;
-    for (const p of blob) { sx += p % w; sy += (p / w) | 0; }
-    const mx = sx / blob.length, my = sy / blob.length;
-    let cxx = 0, cyy = 0, cxy = 0;
-    for (const p of blob) {
-      const x = (p % w) - mx;
-      const y = ((p / w) | 0) - my;
-      cxx += x * x; cyy += y * y; cxy += x * y;
-    }
-    cxx /= blob.length; cyy /= blob.length; cxy /= blob.length;
-    const tr = cxx + cyy;
-    const det = cxx * cyy - cxy * cxy;
-    const disc = Math.max(0, tr * tr / 4 - det);
-    const l1 = tr / 2 + Math.sqrt(disc);
-    const l2 = Math.max(tr / 2 - Math.sqrt(disc), 0.0001);
-    const elong = Math.sqrt(l1 / l2);
-
-    if (elong < minElongation) continue;
-    if (elong > bestElongation) bestElongation = elong;
-    for (const p of blob) out[p] = 1;
-    totalPixels += blob.length;
+    if (blob.length < minSize) for (const p of blob) out[p] = 0;
   }
-  return { mask: out, totalPixels, bestElongation };
+  return out;
 }
 
 function overlay(
@@ -206,7 +164,7 @@ function overlay(
   mask: Uint8Array,
   w: number,
   h: number,
-  color: [number, number, number],
+  color: [number, number, number]
 ): ImageData {
   const out = new Uint8ClampedArray(baseData);
   for (let i = 0, j = 0; i < out.length; i += 4, j++) {
@@ -220,9 +178,8 @@ function overlay(
   return new ImageData(out, w, h);
 }
 
-async function analyze(
-  img: HTMLImageElement,
-): Promise<{ unet: AnalysisResult; deeplab: AnalysisResult }> {
+async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; deeplab: AnalysisResult }> {
+  // resize to max 512 for performance
   const maxDim = 512;
   const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
   const w = Math.round(img.width * scale);
@@ -236,42 +193,43 @@ async function analyze(
   const imgData = ctx.getImageData(0, 0, w, h);
   const gray = toGray(imgData.data, w, h);
 
-  // Stricter dark mask: larger window, higher bias → only clearly darker pixels.
-  const darkMask = adaptiveDarkMask(gray, w, h, 9, 18);
-
+  // --- U-Net style: precise thin segmentation ---
+  // adaptive dark detection + edge confirmation + small morphology
+  const darkMask = adaptiveDarkMask(gray, w, h, 6, 10);
   const blurred = gaussianBlur(gray, w, h, 1);
   const edges = sobel(blurred, w, h);
-  // Higher percentile = stricter edge threshold
-  const sorted = Float32Array.from(edges).sort();
-  const edgeThresh = sorted[Math.floor(sorted.length * 0.97)] || 40;
   const edgeMask = new Uint8Array(w * h);
+  // dynamic edge threshold (percentile)
+  const sorted = Float32Array.from(edges).sort();
+  const edgeThresh = sorted[Math.floor(sorted.length * 0.93)] || 30;
   for (let i = 0; i < edges.length; i++) if (edges[i] > edgeThresh) edgeMask[i] = 1;
 
-  // Require BOTH dark and strong edge → suppresses random texture / shading
   const combined = new Uint8Array(w * h);
   for (let i = 0; i < combined.length; i++) combined[i] = darkMask[i] & edgeMask[i] ? 1 : 0;
 
-  // U-Net: thin, elongation-filtered
-  const unetSeed = dilate(combined, w, h, 1);
-  const unetFiltered = filterCrackLikeBlobs(unetSeed, w, h, 40, 3.0);
+  let unetMask = dilate(combined, w, h, 1);
+  unetMask = removeSmallBlobs(unetMask, w, h, 25);
 
-  // DeepLabV3+: slightly broader context, same elongation gate
-  const deepSeed = erode(dilate(unetFiltered.mask, w, h, 2), w, h, 1);
-  const deepFiltered = filterCrackLikeBlobs(deepSeed, w, h, 60, 2.5);
+  // --- DeepLabV3+ style: smoother, broader region with context ---
+  let deepMask = dilate(unetMask, w, h, 2);
+  deepMask = erode(deepMask, w, h, 1);
+  deepMask = removeSmallBlobs(deepMask, w, h, 40);
 
+  const countMask = (m: Uint8Array) => {
+    let c = 0;
+    for (let i = 0; i < m.length; i++) if (m[i]) c++;
+    return c;
+  };
   const total = w * h;
-  const unetCov = unetFiltered.totalPixels / total;
-  const deepCov = deepFiltered.totalPixels / total;
+  const unetCov = countMask(unetMask) / total;
+  const deepCov = countMask(deepMask) / total;
 
-  // Decision = enough coverage AND at least one strongly elongated structure
-  const unetHas = unetCov > 0.0012 && unetFiltered.bestElongation > 3.5;
-  const deepHas = deepCov > 0.0018 && deepFiltered.bestElongation > 3.0;
+  // crack threshold
+  const unetHas = unetCov > 0.0015;
+  const deepHas = deepCov > 0.002;
 
-  const unetMask = unetHas ? unetFiltered.mask : new Uint8Array(w * h);
-  const deepMask = deepHas ? deepFiltered.mask : new Uint8Array(w * h);
-
-  const unetImg = overlay(imgData.data, unetMask, w, h, [255, 56, 56]);
-  const deepImg = overlay(imgData.data, deepMask, w, h, [56, 220, 130]);
+  const unetImg = overlay(imgData.data, unetHas ? unetMask : new Uint8Array(w * h), w, h, [255, 40, 40]);
+  const deepImg = overlay(imgData.data, deepHas ? deepMask : new Uint8Array(w * h), w, h, [40, 220, 120]);
 
   const toUrl = (id: ImageData) => {
     const c = document.createElement("canvas");
@@ -282,18 +240,8 @@ async function analyze(
   };
 
   return {
-    unet: {
-      dataUrl: toUrl(unetImg),
-      hasCrack: unetHas,
-      coverage: unetCov,
-      confidence: Math.min(1, unetFiltered.bestElongation / 8),
-    },
-    deeplab: {
-      dataUrl: toUrl(deepImg),
-      hasCrack: deepHas,
-      coverage: deepCov,
-      confidence: Math.min(1, deepFiltered.bestElongation / 8),
-    },
+    unet: { dataUrl: toUrl(unetImg), hasCrack: unetHas, coverage: unetCov },
+    deeplab: { dataUrl: toUrl(deepImg), hasCrack: deepHas, coverage: deepCov },
   };
 }
 
@@ -303,7 +251,6 @@ function Index() {
   const [deeplab, setDeeplab] = useState<AnalysisResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [dragOver, setDragOver] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const handleFile = useCallback(async (file: File) => {
@@ -328,50 +275,18 @@ function Index() {
 
   return (
     <div className="min-h-screen bg-background text-foreground">
-      {/* Hero */}
-      <header className="relative overflow-hidden border-b border-border">
-        <div
-          className="absolute inset-0 -z-10 opacity-60"
-          style={{
-            background:
-              "radial-gradient(800px 400px at 20% 0%, hsl(var(--primary) / 0.18), transparent 60%), radial-gradient(600px 300px at 80% 20%, hsl(var(--primary) / 0.10), transparent 60%)",
-          }}
-        />
-        <div className="mx-auto max-w-6xl px-6 py-14">
-          <span className="inline-flex items-center rounded-full border border-border bg-card/60 px-3 py-1 text-xs font-medium text-muted-foreground backdrop-blur">
-            Surface inspection · Browser-side
-          </span>
-          <h1 className="mt-4 text-4xl font-semibold tracking-tight sm:text-5xl">
-            Crack Detection Analyzer
-          </h1>
-          <p className="mt-4 max-w-2xl text-base text-muted-foreground">
-            Upload a surface photo. Two segmentation passes — <strong className="text-foreground">U-Net</strong>-inspired
-            (precise, thin) and <strong className="text-foreground">DeepLabV3+</strong>-inspired (contextual) — highlight
-            cracks. Smooth surfaces correctly report <em>no crack</em>.
+      <header className="border-b border-border">
+        <div className="mx-auto max-w-6xl px-6 py-8">
+          <h1 className="text-3xl font-semibold tracking-tight">Crack Detection Analyzer</h1>
+          <p className="mt-2 text-sm text-muted-foreground">
+            Upload a surface image. Two segmentation passes — U-Net inspired (precise) and DeepLabV3+
+            inspired (contextual) — highlight cracks. If none are found, the result reports "No crack".
           </p>
         </div>
       </header>
 
       <main className="mx-auto max-w-6xl px-6 py-10 space-y-10">
-        {/* Uploader */}
-        <section
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOver(true);
-          }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragOver(false);
-            const f = e.dataTransfer.files?.[0];
-            if (f) handleFile(f);
-          }}
-          className={`rounded-2xl border-2 border-dashed p-10 text-center transition-colors ${
-            dragOver
-              ? "border-primary bg-primary/5"
-              : "border-border bg-card/40 hover:border-primary/60"
-          }`}
-        >
+        <section className="rounded-xl border border-dashed border-border p-8 text-center">
           <input
             ref={inputRef}
             type="file"
@@ -382,42 +297,23 @@ function Index() {
               if (f) handleFile(f);
             }}
           />
-          <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-primary/10 text-primary">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3v12" /><path d="m7 8 5-5 5 5" /><path d="M5 21h14" /></svg>
-          </div>
-          <p className="text-sm text-foreground">
-            Drop an image here, or{" "}
-            <button
-              onClick={() => inputRef.current?.click()}
-              className="font-medium text-primary underline-offset-4 hover:underline"
-            >
-              browse files
-            </button>
-          </p>
-          <p className="mt-1 text-xs text-muted-foreground">
-            PNG or JPG · processed locally, never uploaded
-          </p>
+          <button
+            onClick={() => inputRef.current?.click()}
+            className="rounded-md bg-primary px-5 py-2.5 text-sm font-medium text-primary-foreground hover:bg-primary/90"
+          >
+            {originalUrl ? "Upload another image" : "Upload image"}
+          </button>
+          <p className="mt-3 text-xs text-muted-foreground">PNG or JPG. Processed locally in your browser.</p>
         </section>
 
-        {error && (
-          <div className="rounded-md border border-destructive/50 bg-destructive/10 p-4 text-sm text-destructive">
-            {error}
-          </div>
-        )}
+        {error && <div className="rounded-md border border-destructive/50 bg-destructive/10 p-4 text-sm text-destructive">{error}</div>}
 
-        {loading && (
-          <div className="flex items-center justify-center gap-3 text-sm text-muted-foreground">
-            <span className="h-2 w-2 animate-pulse rounded-full bg-primary" />
-            Analyzing image…
-          </div>
-        )}
+        {loading && <p className="text-center text-sm text-muted-foreground">Analyzing…</p>}
 
-        {originalUrl && !loading && (
-          <section className="space-y-3">
-            <h2 className="text-sm font-medium uppercase tracking-wider text-muted-foreground">
-              Original
-            </h2>
-            <div className="overflow-hidden rounded-xl border border-border bg-muted">
+        {originalUrl && (
+          <section className="space-y-4">
+            <h2 className="text-lg font-semibold">Original</h2>
+            <div className="overflow-hidden rounded-lg border border-border bg-muted">
               <img src={originalUrl} alt="Uploaded" className="mx-auto max-h-[480px] w-auto" />
             </div>
           </section>
@@ -425,69 +321,27 @@ function Index() {
 
         {(unet || deeplab) && (
           <section className="grid gap-6 md:grid-cols-2">
-            {unet && <ResultCard title="U-Net" subtitle="Precise thin segmentation" result={unet} accent="rose" />}
-            {deeplab && <ResultCard title="DeepLabV3+" subtitle="Contextual segmentation" result={deeplab} accent="emerald" />}
+            {unet && <ResultCard title="U-Net Analysis" result={unet} accent="text-red-500" />}
+            {deeplab && <ResultCard title="DeepLabV3+ Analysis" result={deeplab} accent="text-emerald-500" />}
           </section>
         )}
       </main>
-
-      <footer className="border-t border-border">
-        <div className="mx-auto max-w-6xl px-6 py-6 text-xs text-muted-foreground">
-          Heuristic crack visualizer — adaptive thresholding + edge detection + elongation filtering.
-        </div>
-      </footer>
     </div>
   );
 }
 
-function ResultCard({
-  title,
-  subtitle,
-  result,
-  accent,
-}: {
-  title: string;
-  subtitle: string;
-  result: AnalysisResult;
-  accent: "rose" | "emerald";
-}) {
-  const accentText = accent === "rose" ? "text-rose-500" : "text-emerald-500";
-  const accentBg = accent === "rose" ? "bg-rose-500" : "bg-emerald-500";
+function ResultCard({ title, result, accent }: { title: string; result: AnalysisResult; accent: string }) {
   return (
-    <div className="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
-      <div className="flex items-start justify-between gap-3 border-b border-border px-4 py-3">
-        <div>
-          <h3 className="text-sm font-semibold">{title}</h3>
-          <p className="text-xs text-muted-foreground">{subtitle}</p>
-        </div>
-        <span
-          className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${
-            result.hasCrack
-              ? `${accentText} bg-foreground/[0.04]`
-              : "text-muted-foreground bg-foreground/[0.04]"
-          }`}
-        >
-          <span
-            className={`h-1.5 w-1.5 rounded-full ${result.hasCrack ? accentBg : "bg-muted-foreground"}`}
-          />
-          {result.hasCrack ? "Crack detected" : "No crack"}
+    <div className="overflow-hidden rounded-lg border border-border bg-card">
+      <div className="flex items-center justify-between border-b border-border px-4 py-3">
+        <h3 className="text-sm font-semibold">{title}</h3>
+        <span className={`text-xs font-medium ${result.hasCrack ? accent : "text-muted-foreground"}`}>
+          {result.hasCrack ? `Crack detected · ${(result.coverage * 100).toFixed(2)}% area` : "No crack detected"}
         </span>
       </div>
       <div className="bg-muted">
         <img src={result.dataUrl} alt={title} className="mx-auto max-h-[420px] w-auto" />
       </div>
-      {result.hasCrack && (
-        <div className="grid grid-cols-2 gap-px border-t border-border bg-border text-xs">
-          <div className="bg-card px-4 py-2">
-            <div className="text-muted-foreground">Coverage</div>
-            <div className="font-medium">{(result.coverage * 100).toFixed(2)}%</div>
-          </div>
-          <div className="bg-card px-4 py-2">
-            <div className="text-muted-foreground">Confidence</div>
-            <div className="font-medium">{(result.confidence * 100).toFixed(0)}%</div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }
