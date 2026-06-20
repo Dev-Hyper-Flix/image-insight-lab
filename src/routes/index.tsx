@@ -142,76 +142,6 @@ function erode(mask: Uint8Array, w: number, h: number, r: number): Uint8Array {
   return out;
 }
 
-// Frangi vesselness at a single scale. Hessian eigen-analysis flags pixels
-// where one eigenvalue is large+positive (dark ridge) and the other ~0.
-function frangiScale(gray: Float32Array, w: number, h: number, sigma: number): Float32Array {
-  const radius = Math.max(1, Math.round(sigma * 3));
-  const blurred = gaussianBlur(gray, w, h, radius);
-  const s2 = sigma * sigma;
-  const out = new Float32Array(w * h);
-  const beta = 0.5;
-  const c = 15;
-
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1; x < w - 1; x++) {
-      const i = y * w + x;
-      const Lxx = blurred[i - 1] - 2 * blurred[i] + blurred[i + 1];
-      const Lyy = blurred[i - w] - 2 * blurred[i] + blurred[i + w];
-      const Lxy =
-        (blurred[i - w - 1] + blurred[i + w + 1] -
-          blurred[i - w + 1] - blurred[i + w - 1]) / 4;
-
-      const hxx = s2 * Lxx, hyy = s2 * Lyy, hxy = s2 * Lxy;
-      const tr = hxx + hyy;
-      const det = hxx * hyy - hxy * hxy;
-      const disc = Math.sqrt(Math.max(0, tr * tr / 4 - det));
-      let l1 = tr / 2 - disc;
-      let l2 = tr / 2 + disc;
-      if (Math.abs(l1) > Math.abs(l2)) { const t = l1; l1 = l2; l2 = t; }
-
-      // Dark ridge → larger-magnitude eigenvalue positive
-      if (l2 <= 0) { out[i] = 0; continue; }
-      const Rb = l1 / l2;
-      const S = Math.sqrt(l1 * l1 + l2 * l2);
-      out[i] =
-        Math.exp(-(Rb * Rb) / (2 * beta * beta)) *
-        (1 - Math.exp(-(S * S) / (2 * c * c)));
-    }
-  }
-  return out;
-}
-
-function frangiMultiscale(gray: Float32Array, w: number, h: number, scales: number[]): Float32Array {
-  const out = new Float32Array(w * h);
-  for (const s of scales) {
-    const v = frangiScale(gray, w, h, s);
-    for (let i = 0; i < out.length; i++) if (v[i] > out[i]) out[i] = v[i];
-  }
-  return out;
-}
-
-// Hysteresis threshold: keep strong pixels + weak pixels connected to them.
-function hysteresis(v: Float32Array, w: number, h: number, high: number, low: number): Uint8Array {
-  const out = new Uint8Array(w * h);
-  const stack: number[] = [];
-  for (let i = 0; i < v.length; i++) if (v[i] >= high) { out[i] = 1; stack.push(i); }
-  while (stack.length) {
-    const p = stack.pop()!;
-    const x = p % w, y = (p / w) | 0;
-    for (let dy = -1; dy <= 1; dy++) {
-      for (let dx = -1; dx <= 1; dx++) {
-        if (!dx && !dy) continue;
-        const xx = x + dx, yy = y + dy;
-        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
-        const q = yy * w + xx;
-        if (!out[q] && v[q] >= low) { out[q] = 1; stack.push(q); }
-      }
-    }
-  }
-  return out;
-}
-
-
 // Keep only elongated, crack-like blobs. Uses PCA eigenvalues to compute
 // elongation = sqrt(lambda1/lambda2). Compact blobs (noise, texture) drop out.
 function filterCrackLikeBlobs(
@@ -306,39 +236,36 @@ async function analyze(
   const imgData = ctx.getImageData(0, 0, w, h);
   const gray = toGray(imgData.data, w, h);
 
-  // Multi-scale Frangi ridge map — responds to thin dark line structures.
-  const vessel = frangiMultiscale(gray, w, h, [1, 1.6, 2.4, 3.2]);
+  // Stricter dark mask: larger window, higher bias → only clearly darker pixels.
+  const darkMask = adaptiveDarkMask(gray, w, h, 9, 18);
 
-  // Normalize to [0,1]
-  let vmax = 0;
-  for (let i = 0; i < vessel.length; i++) if (vessel[i] > vmax) vmax = vessel[i];
-  if (vmax > 0) for (let i = 0; i < vessel.length; i++) vessel[i] /= vmax;
+  const blurred = gaussianBlur(gray, w, h, 1);
+  const edges = sobel(blurred, w, h);
+  // Higher percentile = stricter edge threshold
+  const sorted = Float32Array.from(edges).sort();
+  const edgeThresh = sorted[Math.floor(sorted.length * 0.97)] || 40;
+  const edgeMask = new Uint8Array(w * h);
+  for (let i = 0; i < edges.length; i++) if (edges[i] > edgeThresh) edgeMask[i] = 1;
 
-  // Data-driven thresholds with absolute floor → smooth surfaces stay empty.
-  const nonzero: number[] = [];
-  for (let i = 0; i < vessel.length; i++) if (vessel[i] > 0.02) nonzero.push(vessel[i]);
-  nonzero.sort((a, b) => a - b);
-  const pick = (p: number) =>
-    nonzero.length ? nonzero[Math.min(nonzero.length - 1, Math.floor(nonzero.length * p))] : 1;
-  const highT = Math.max(0.30, pick(0.93));
-  const lowT = Math.max(0.16, pick(0.78));
+  // Require BOTH dark and strong edge → suppresses random texture / shading
+  const combined = new Uint8Array(w * h);
+  for (let i = 0; i < combined.length; i++) combined[i] = darkMask[i] & edgeMask[i] ? 1 : 0;
 
-  const ridgeMask = hysteresis(vessel, w, h, highT, lowT);
+  // U-Net: thin, elongation-filtered
+  const unetSeed = dilate(combined, w, h, 1);
+  const unetFiltered = filterCrackLikeBlobs(unetSeed, w, h, 40, 3.0);
 
-  // U-Net: thin, precise
-  const unetFiltered = filterCrackLikeBlobs(ridgeMask, w, h, 50, 3.5);
-
-  // DeepLabV3+: slightly broader contextual region
+  // DeepLabV3+: slightly broader context, same elongation gate
   const deepSeed = erode(dilate(unetFiltered.mask, w, h, 2), w, h, 1);
-  const deepFiltered = filterCrackLikeBlobs(deepSeed, w, h, 70, 2.8);
+  const deepFiltered = filterCrackLikeBlobs(deepSeed, w, h, 60, 2.5);
 
   const total = w * h;
   const unetCov = unetFiltered.totalPixels / total;
   const deepCov = deepFiltered.totalPixels / total;
 
-  const unetHas = unetCov > 0.0012 && unetFiltered.bestElongation > 3.8;
-  const deepHas = deepCov > 0.0018 && deepFiltered.bestElongation > 3.2;
-
+  // Decision = enough coverage AND at least one strongly elongated structure
+  const unetHas = unetCov > 0.0012 && unetFiltered.bestElongation > 3.5;
+  const deepHas = deepCov > 0.0018 && deepFiltered.bestElongation > 3.0;
 
   const unetMask = unetHas ? unetFiltered.mask : new Uint8Array(w * h);
   const deepMask = deepHas ? deepFiltered.mask : new Uint8Array(w * h);
