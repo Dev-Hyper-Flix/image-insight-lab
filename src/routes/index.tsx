@@ -319,8 +319,8 @@ async function analyze(
   }
 
   // === Stage 3: adaptive thresholding on ridge map ===
-  // U-Net pass: strict threshold -> precise thin masks
-  const unetThresh = percentile(ridge, 0.985);
+  // U-Net pass: sensitive threshold -> precise thin masks (tight, no dilation)
+  const unetThresh = percentile(ridge, 0.96);
   const unetRaw = new Uint8Array(w * h);
   for (let i = 0; i < ridge.length; i++) if (ridge[i] > unetThresh) unetRaw[i] = 1;
 
