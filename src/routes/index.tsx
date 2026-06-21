@@ -292,13 +292,12 @@ async function analyze(
   ctx.drawImage(img, 0, 0, w, h);
   const imgData = ctx.getImageData(0, 0, w, h);
 
-  // === Stage 1: noise reduction ===
-  // grayscale -> median(3x3) to kill salt/pepper -> mild Gaussian to flatten texture
+  // === Stage 1: prepare grayscale (DeepLab uses denoised input; U-Net runs on raw then filters AFTER) ===
   const gray = toGray(imgData.data, w, h);
   const denoised1 = median3(gray, w, h);
   const denoised = gaussianBlur(denoised1, w, h, 1);
 
-  // Build a visual denoised preview for the UI
+  // Visual denoised preview for the UI
   const denoisedData = new Uint8ClampedArray(imgData.data);
   for (let i = 0, j = 0; i < denoisedData.length; i += 4, j++) {
     const v = Math.max(0, Math.min(255, denoised[j]));
@@ -309,30 +308,36 @@ async function analyze(
   }
   const denoisedImg = new ImageData(denoisedData, w, h);
 
-  // === Stage 2: multi-scale Hessian ridge response (dark line detector) ===
+  // === Stage 2: ridge response ===
+  // U-Net: model runs on RAW grayscale first; noise is removed AFTER via morphology + blob filter
+  const uR1 = ridgeResponse(gray, w, h, 1);
+  const uR2 = ridgeResponse(gray, w, h, 2);
+  const unetRidge = new Float32Array(w * h);
+  for (let i = 0; i < unetRidge.length; i++) unetRidge[i] = Math.max(uR1[i], uR2[i]);
+
+  // DeepLab: multi-scale on denoised input (unchanged — user said DeepLab is perfect)
   const r1 = ridgeResponse(denoised, w, h, 1);
   const r2 = ridgeResponse(denoised, w, h, 2);
   const r3 = ridgeResponse(denoised, w, h, 3);
   const ridge = new Float32Array(w * h);
-  for (let i = 0; i < ridge.length; i++) {
-    ridge[i] = Math.max(r1[i], r2[i], r3[i]);
-  }
+  for (let i = 0; i < ridge.length; i++) ridge[i] = Math.max(r1[i], r2[i], r3[i]);
 
-  // === Stage 3: adaptive thresholding on ridge map ===
-  // U-Net pass: sensitive threshold -> precise thin masks (tight, no dilation)
-  const unetThresh = percentile(ridge, 0.96);
+  // === Stage 3: thresholding ===
+  // U-Net: stricter threshold -> only the strongest, thinnest ridges
+  const unetThresh = percentile(unetRidge, 0.988);
   const unetRaw = new Uint8Array(w * h);
-  for (let i = 0; i < ridge.length; i++) if (ridge[i] > unetThresh) unetRaw[i] = 1;
+  for (let i = 0; i < unetRidge.length; i++) if (unetRidge[i] > unetThresh) unetRaw[i] = 1;
 
-  // DeepLabV3+ pass: softer threshold + context dilation -> broader region
   const deepThresh = percentile(ridge, 0.97);
   const deepRaw = new Uint8Array(w * h);
   for (let i = 0; i < ridge.length; i++) if (ridge[i] > deepThresh) deepRaw[i] = 1;
 
-  // === Stage 4: morphology + linearity filter (rejects round noise blobs) ===
-  // U-Net: keep thin lines — skip erode, just light dilation to close gaps
-  let unetMask = dilate(unetRaw, w, h, 1);
-  const unetFiltered = keepLinearBlobs(unetMask, w, h, 15, 1.8);
+  // === Stage 4: post-model noise filtering ===
+  // U-Net: morphological opening (erode -> dilate) wipes speckle, then keep only long linear blobs.
+  // No final dilation so lines stay thin -> smaller area than DeepLab.
+  let unetMask = erode(unetRaw, w, h, 1);
+  unetMask = dilate(unetMask, w, h, 1);
+  const unetFiltered = keepLinearBlobs(unetMask, w, h, 80, 3.0);
 
   let deepMask = dilate(deepRaw, w, h, 2);
   deepMask = erode(deepMask, w, h, 1);
