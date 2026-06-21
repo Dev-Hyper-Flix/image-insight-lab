@@ -319,8 +319,8 @@ async function analyze(
   }
 
   // === Stage 3: adaptive thresholding on ridge map ===
-  // U-Net pass: strict threshold -> precise thin masks
-  const unetThresh = percentile(ridge, 0.985);
+  // U-Net pass: sensitive threshold -> precise thin masks (tight, no dilation)
+  const unetThresh = percentile(ridge, 0.96);
   const unetRaw = new Uint8Array(w * h);
   for (let i = 0; i < ridge.length; i++) if (ridge[i] > unetThresh) unetRaw[i] = 1;
 
@@ -330,9 +330,9 @@ async function analyze(
   for (let i = 0; i < ridge.length; i++) if (ridge[i] > deepThresh) deepRaw[i] = 1;
 
   // === Stage 4: morphology + linearity filter (rejects round noise blobs) ===
-  let unetMask = erode(unetRaw, w, h, 1);
-  unetMask = dilate(unetMask, w, h, 1);
-  const unetFiltered = keepLinearBlobs(unetMask, w, h, 30, 2.5);
+  // U-Net: keep thin lines — skip erode, just light dilation to close gaps
+  let unetMask = dilate(unetRaw, w, h, 1);
+  const unetFiltered = keepLinearBlobs(unetMask, w, h, 15, 1.8);
 
   let deepMask = dilate(deepRaw, w, h, 2);
   deepMask = erode(deepMask, w, h, 1);
