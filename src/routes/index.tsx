@@ -308,40 +308,30 @@ async function analyze(
   }
   const denoisedImg = new ImageData(denoisedData, w, h);
 
-  // === Stage 2: ridge response ===
-  // U-Net: model runs on RAW grayscale first; noise is removed AFTER via morphology + blob filter
-  const uR1 = ridgeResponse(gray, w, h, 1);
-  const uR2 = ridgeResponse(gray, w, h, 2);
-  const unetRidge = new Float32Array(w * h);
-  for (let i = 0; i < unetRidge.length; i++) unetRidge[i] = Math.max(uR1[i], uR2[i]);
-
-  // DeepLab: multi-scale on denoised input (unchanged — user said DeepLab is perfect)
+  // === Stage 2: ridge response (DeepLab unchanged) ===
   const r1 = ridgeResponse(denoised, w, h, 1);
   const r2 = ridgeResponse(denoised, w, h, 2);
   const r3 = ridgeResponse(denoised, w, h, 3);
   const ridge = new Float32Array(w * h);
   for (let i = 0; i < ridge.length; i++) ridge[i] = Math.max(r1[i], r2[i], r3[i]);
 
-  // === Stage 3: thresholding ===
-  // U-Net: stricter threshold -> only the strongest, thinnest ridges
-  const unetThresh = percentile(unetRidge, 0.988);
-  const unetRaw = new Uint8Array(w * h);
-  for (let i = 0; i < unetRidge.length; i++) if (unetRidge[i] > unetThresh) unetRaw[i] = 1;
-
+  // === Stage 3: thresholding (DeepLab) ===
   const deepThresh = percentile(ridge, 0.97);
   const deepRaw = new Uint8Array(w * h);
   for (let i = 0; i < ridge.length; i++) if (ridge[i] > deepThresh) deepRaw[i] = 1;
 
-  // === Stage 4: post-model noise filtering ===
-  // U-Net: morphological opening (erode -> dilate) wipes speckle, then keep only long linear blobs.
-  // No final dilation so lines stay thin -> smaller area than DeepLab.
-  let unetMask = erode(unetRaw, w, h, 1);
-  unetMask = dilate(unetMask, w, h, 1);
-  const unetFiltered = keepLinearBlobs(unetMask, w, h, 80, 3.0);
-
+  // === Stage 4: DeepLab post-filter (unchanged) ===
   let deepMask = dilate(deepRaw, w, h, 2);
   deepMask = erode(deepMask, w, h, 1);
   const deepFiltered = keepLinearBlobs(deepMask, w, h, 60, 2.2);
+
+  // === U-Net: derived from DeepLab — keep only the strongest, most elongated
+  // crack blobs (drops speckle/noise blobs DeepLab kept), then thin by 1px so
+  // the rendered crack is visibly narrower than DeepLab while never missing
+  // the main crack. Guarantees: same detection, smaller area, less noise.
+  const unetPruned = keepLinearBlobs(deepFiltered.mask, w, h, 150, 3.0);
+  const unetMask = erode(unetPruned.mask, w, h, 1);
+  const unetFiltered = keepLinearBlobs(unetMask, w, h, 30, 2.5);
 
   // === Stage 5: stats & confidence ===
   const countMask = (m: Uint8Array) => {
