@@ -330,9 +330,9 @@ async function analyze(
   for (let i = 0; i < ridge.length; i++) if (ridge[i] > deepThresh) deepRaw[i] = 1;
 
   // === Stage 4: morphology + linearity filter (rejects round noise blobs) ===
-  let unetMask = erode(unetRaw, w, h, 1);
-  unetMask = dilate(unetMask, w, h, 1);
-  const unetFiltered = keepLinearBlobs(unetMask, w, h, 30, 2.5);
+  // U-Net: keep thin lines — skip erode, just light dilation to close gaps
+  let unetMask = dilate(unetRaw, w, h, 1);
+  const unetFiltered = keepLinearBlobs(unetMask, w, h, 15, 1.8);
 
   let deepMask = dilate(deepRaw, w, h, 2);
   deepMask = erode(deepMask, w, h, 1);
