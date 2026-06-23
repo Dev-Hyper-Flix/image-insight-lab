@@ -367,7 +367,7 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   }
   deepMask = dilate(deepMask, w, h, 2);
   deepMask = erode(deepMask, w, h, 1);
-  deepMask = filterBlobs(deepMask, w, h, 50, 1.8);
+  deepMask = filterBlobs(deepMask, w, h, 80, 2.4);
 
   const countMask = (m: Uint8Array) => {
     let c = 0;
@@ -379,8 +379,8 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   const deepCov = countMask(deepMask) / total;
 
   // crack threshold — require both meaningful area
-  const unetHas = unetCov > 0.0008;
-  const deepHas = deepCov > 0.0012;
+  const unetHas = unetCov > 0.0015;
+  const deepHas = deepCov > 0.0025;
 
   const unetImg = overlay(imgData.data, unetHas ? unetMask : new Uint8Array(w * h), w, h, [255, 40, 40]);
   const deepImg = overlay(imgData.data, deepHas ? deepMask : new Uint8Array(w * h), w, h, [40, 220, 120]);
