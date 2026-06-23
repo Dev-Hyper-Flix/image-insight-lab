@@ -330,7 +330,7 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
 
   // --- DeepLabV3+ style: contextual — grow from unet seeds into the broader tophat region ---
   // Region growing: any tophat pixel connected to a unet seed
-  let deepMask = new Uint8Array(w * h);
+  let deepMask: Uint8Array = new Uint8Array(w * h);
   const visited = new Uint8Array(w * h);
   const stack: number[] = [];
   for (let i = 0; i < unetMask.length; i++) if (unetMask[i]) { stack.push(i); visited[i] = 1; deepMask[i] = 1; }
