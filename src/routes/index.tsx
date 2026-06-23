@@ -409,10 +409,28 @@ type ImageAnalysis = {
   loading: boolean;
 };
 
+type DatasetLabel = "crack" | "no-crack";
+type DatasetItem = {
+  id: string;
+  name: string;
+  url: string;
+  label: DatasetLabel;
+  predicted?: DatasetLabel;
+  unetCov?: number;
+  deepCov?: number;
+  evaluating?: boolean;
+};
+
 function Index() {
   const [items, setItems] = useState<ImageAnalysis[]>([]);
   const [busy, setBusy] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  // Dataset state
+  const [dataset, setDataset] = useState<DatasetItem[]>([]);
+  const [datasetLabel, setDatasetLabel] = useState<DatasetLabel>("crack");
+  const [datasetBusy, setDatasetBusy] = useState(false);
+  const datasetInputRef = useRef<HTMLInputElement>(null);
 
   const handleFiles = useCallback(async (files: File[]) => {
     if (!files.length) return;
@@ -427,7 +445,6 @@ function Index() {
     setItems((prev) => [...newItems, ...prev]);
     setBusy(true);
 
-    // Sequential to keep memory in check
     for (let i = 0; i < newItems.length; i++) {
       const it = newItems[i];
       try {
@@ -448,6 +465,47 @@ function Index() {
     setBusy(false);
   }, []);
 
+  const addDatasetFiles = useCallback((files: File[], label: DatasetLabel) => {
+    if (!files.length) return;
+    const newItems: DatasetItem[] = files.map((f) => ({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      name: f.name,
+      url: URL.createObjectURL(f),
+      label,
+    }));
+    setDataset((prev) => [...newItems, ...prev]);
+  }, []);
+
+  const evaluateDataset = useCallback(async () => {
+    if (!dataset.length) return;
+    setDatasetBusy(true);
+    // Mark all as evaluating
+    setDataset((prev) => prev.map((d) => ({ ...d, evaluating: true, predicted: undefined })));
+    for (const d of dataset) {
+      try {
+        const img = await loadImage(d.url);
+        const result = await analyze(img);
+        const predicted: DatasetLabel = result.unet.hasCrack || result.deeplab.hasCrack ? "crack" : "no-crack";
+        setDataset((prev) =>
+          prev.map((x) =>
+            x.id === d.id
+              ? { ...x, evaluating: false, predicted, unetCov: result.unet.coverage, deepCov: result.deeplab.coverage }
+              : x
+          )
+        );
+      } catch {
+        setDataset((prev) => prev.map((x) => (x.id === d.id ? { ...x, evaluating: false } : x)));
+      }
+    }
+    setDatasetBusy(false);
+  }, [dataset]);
+
+  const crackCount = dataset.filter((d) => d.label === "crack").length;
+  const noCrackCount = dataset.length - crackCount;
+  const evaluated = dataset.filter((d) => d.predicted);
+  const correct = evaluated.filter((d) => d.predicted === d.label).length;
+  const accuracy = evaluated.length ? (correct / evaluated.length) * 100 : null;
+
   return (
     <div className="min-h-screen bg-background text-foreground">
       <header className="border-b border-border">
@@ -460,7 +518,155 @@ function Index() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-6xl px-6 py-10 space-y-10">
+      <main className="mx-auto max-w-6xl px-6 py-10 space-y-12">
+        {/* ---------- Dataset uploader ---------- */}
+        <section className="rounded-xl border border-border bg-card p-6 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-xl font-semibold">Dataset</h2>
+              <p className="text-sm text-muted-foreground">
+                Bulk-upload labeled images, manage labels, and evaluate detector accuracy.
+              </p>
+            </div>
+            <div className="flex items-center gap-3 text-xs text-muted-foreground">
+              <span className="rounded-full bg-red-500/10 px-2 py-1 text-red-500 font-medium">
+                crack: {crackCount}
+              </span>
+              <span className="rounded-full bg-emerald-500/10 px-2 py-1 text-emerald-500 font-medium">
+                no-crack: {noCrackCount}
+              </span>
+              {accuracy !== null && (
+                <span className="rounded-full bg-primary/10 px-2 py-1 text-primary font-medium">
+                  accuracy: {accuracy.toFixed(1)}% ({correct}/{evaluated.length})
+                </span>
+              )}
+            </div>
+          </div>
+
+          <input
+            ref={datasetInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              const fs = Array.from(e.target.files ?? []);
+              if (fs.length) addDatasetFiles(fs, datasetLabel);
+              e.target.value = "";
+            }}
+          />
+
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex rounded-md border border-border overflow-hidden text-sm">
+              <button
+                onClick={() => setDatasetLabel("crack")}
+                className={`px-3 py-1.5 ${datasetLabel === "crack" ? "bg-red-500 text-white" : "bg-transparent hover:bg-muted"}`}
+              >
+                Crack
+              </button>
+              <button
+                onClick={() => setDatasetLabel("no-crack")}
+                className={`px-3 py-1.5 ${datasetLabel === "no-crack" ? "bg-emerald-500 text-white" : "bg-transparent hover:bg-muted"}`}
+              >
+                No-crack
+              </button>
+            </div>
+            <button
+              onClick={() => datasetInputRef.current?.click()}
+              disabled={datasetBusy}
+              className="rounded-md bg-primary px-4 py-1.5 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-60"
+            >
+              Upload as “{datasetLabel}”
+            </button>
+            <button
+              onClick={evaluateDataset}
+              disabled={datasetBusy || !dataset.length}
+              className="rounded-md border border-border px-4 py-1.5 text-sm font-medium hover:bg-muted disabled:opacity-60"
+            >
+              {datasetBusy ? "Evaluating…" : "Evaluate dataset"}
+            </button>
+            {dataset.length > 0 && (
+              <button
+                onClick={() => setDataset([])}
+                disabled={datasetBusy}
+                className="rounded-md border border-border px-4 py-1.5 text-sm font-medium hover:bg-muted disabled:opacity-60"
+              >
+                Clear dataset
+              </button>
+            )}
+          </div>
+
+          {dataset.length === 0 ? (
+            <p className="text-xs text-muted-foreground">
+              No dataset items yet. Pick a label, then upload one or more images.
+            </p>
+          ) : (
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+              {dataset.map((d) => {
+                const isCorrect = d.predicted && d.predicted === d.label;
+                const isWrong = d.predicted && d.predicted !== d.label;
+                return (
+                  <div
+                    key={d.id}
+                    className={`group relative overflow-hidden rounded-md border ${
+                      isWrong ? "border-destructive" : isCorrect ? "border-emerald-500/60" : "border-border"
+                    } bg-muted`}
+                  >
+                    <img src={d.url} alt={d.name} className="aspect-square w-full object-cover" />
+                    <div className="absolute inset-x-0 top-0 flex justify-between p-1.5 text-[10px]">
+                      <span
+                        className={`rounded px-1.5 py-0.5 font-medium text-white ${
+                          d.label === "crack" ? "bg-red-500/90" : "bg-emerald-500/90"
+                        }`}
+                      >
+                        {d.label}
+                      </span>
+                      {d.predicted && (
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-medium text-white ${
+                            d.predicted === "crack" ? "bg-red-500/70" : "bg-emerald-500/70"
+                          }`}
+                          title={`U-Net cov ${(d.unetCov ?? 0).toFixed(4)} · DeepLab cov ${(d.deepCov ?? 0).toFixed(4)}`}
+                        >
+                          → {d.predicted}
+                        </span>
+                      )}
+                    </div>
+                    <div className="absolute inset-x-0 bottom-0 flex gap-1 bg-black/60 p-1 opacity-0 transition-opacity group-hover:opacity-100">
+                      <button
+                        onClick={() =>
+                          setDataset((prev) =>
+                            prev.map((x) =>
+                              x.id === d.id
+                                ? { ...x, label: x.label === "crack" ? "no-crack" : "crack", predicted: undefined }
+                                : x
+                            )
+                          )
+                        }
+                        className="flex-1 rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-white hover:bg-white/20"
+                      >
+                        Flip
+                      </button>
+                      <button
+                        onClick={() => setDataset((prev) => prev.filter((x) => x.id !== d.id))}
+                        className="flex-1 rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-white hover:bg-white/20"
+                      >
+                        Delete
+                      </button>
+                    </div>
+                    {d.evaluating && (
+                      <div className="absolute inset-0 flex items-center justify-center bg-black/40 text-[10px] text-white">
+                        analyzing…
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* ---------- Single / batch analyzer ---------- */}
         <section className="rounded-xl border border-dashed border-border p-8 text-center">
           <input
             ref={inputRef}
@@ -480,7 +686,7 @@ function Index() {
               disabled={busy}
               className="rounded-md bg-primary px-5 py-2.5 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-60"
             >
-              {items.length ? "Add more images" : "Upload images"}
+              {items.length ? "Add more images" : "Upload images to analyze"}
             </button>
             {items.length > 0 && (
               <button
