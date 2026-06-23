@@ -343,7 +343,7 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   const core = new Uint8Array(w * h);
   for (let i = 0; i < core.length; i++) core[i] = tophatMask[i] & edgeMask[i] ? 1 : 0;
   let unetMask = dilate(core, w, h, 1);
-  unetMask = filterBlobs(unetMask, w, h, 30, 2.2);
+  unetMask = filterBlobs(unetMask, w, h, 50, 3.0);
 
   // --- DeepLabV3+ style: contextual — grow from unet seeds into the broader tophat region ---
   // Region growing: any tophat pixel connected to a unet seed
