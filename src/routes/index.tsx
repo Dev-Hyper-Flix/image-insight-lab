@@ -382,32 +382,53 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   };
 }
 
+type ImageAnalysis = {
+  id: string;
+  name: string;
+  originalUrl: string;
+  unet: AnalysisResult | null;
+  deeplab: AnalysisResult | null;
+  error?: string;
+  loading: boolean;
+};
+
 function Index() {
-  const [originalUrl, setOriginalUrl] = useState<string | null>(null);
-  const [unet, setUnet] = useState<AnalysisResult | null>(null);
-  const [deeplab, setDeeplab] = useState<AnalysisResult | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [items, setItems] = useState<ImageAnalysis[]>([]);
+  const [busy, setBusy] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const handleFile = useCallback(async (file: File) => {
-    setError(null);
-    setUnet(null);
-    setDeeplab(null);
-    setLoading(true);
-    try {
-      const url = URL.createObjectURL(file);
-      setOriginalUrl(url);
-      const img = await loadImage(url);
-      const result = await analyze(img);
-      setUnet(result.unet);
-      setDeeplab(result.deeplab);
-    } catch (e) {
-      console.error(e);
-      setError("Failed to analyze image.");
-    } finally {
-      setLoading(false);
+  const handleFiles = useCallback(async (files: File[]) => {
+    if (!files.length) return;
+    const newItems: ImageAnalysis[] = files.map((f) => ({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      name: f.name,
+      originalUrl: URL.createObjectURL(f),
+      unet: null,
+      deeplab: null,
+      loading: true,
+    }));
+    setItems((prev) => [...newItems, ...prev]);
+    setBusy(true);
+
+    // Sequential to keep memory in check
+    for (let i = 0; i < newItems.length; i++) {
+      const it = newItems[i];
+      try {
+        const img = await loadImage(it.originalUrl);
+        const result = await analyze(img);
+        setItems((prev) =>
+          prev.map((x) =>
+            x.id === it.id ? { ...x, unet: result.unet, deeplab: result.deeplab, loading: false } : x
+          )
+        );
+      } catch (e) {
+        console.error(e);
+        setItems((prev) =>
+          prev.map((x) => (x.id === it.id ? { ...x, error: "Failed to analyze", loading: false } : x))
+        );
+      }
     }
+    setBusy(false);
   }, []);
 
   return (
@@ -416,8 +437,8 @@ function Index() {
         <div className="mx-auto max-w-6xl px-6 py-8">
           <h1 className="text-3xl font-semibold tracking-tight">Crack Detection Analyzer</h1>
           <p className="mt-2 text-sm text-muted-foreground">
-            Upload a surface image. Two segmentation passes — U-Net inspired (precise) and DeepLabV3+
-            inspired (contextual) — highlight cracks. If none are found, the result reports "No crack".
+            Upload one or more surface images. Each is analyzed with U-Net (precise) and DeepLabV3+
+            (contextual) inspired passes. If none are found, the result reports "No crack".
           </p>
         </div>
       </header>
@@ -428,40 +449,70 @@ function Index() {
             ref={inputRef}
             type="file"
             accept="image/*"
+            multiple
             className="hidden"
             onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) handleFile(f);
+              const fs = Array.from(e.target.files ?? []);
+              if (fs.length) handleFiles(fs);
+              e.target.value = "";
             }}
           />
-          <button
-            onClick={() => inputRef.current?.click()}
-            className="rounded-md bg-primary px-5 py-2.5 text-sm font-medium text-primary-foreground hover:bg-primary/90"
-          >
-            {originalUrl ? "Upload another image" : "Upload image"}
-          </button>
-          <p className="mt-3 text-xs text-muted-foreground">PNG or JPG. Processed locally in your browser.</p>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <button
+              onClick={() => inputRef.current?.click()}
+              disabled={busy}
+              className="rounded-md bg-primary px-5 py-2.5 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-60"
+            >
+              {items.length ? "Add more images" : "Upload images"}
+            </button>
+            {items.length > 0 && (
+              <button
+                onClick={() => setItems([])}
+                disabled={busy}
+                className="rounded-md border border-border px-4 py-2.5 text-sm font-medium hover:bg-muted disabled:opacity-60"
+              >
+                Clear all
+              </button>
+            )}
+          </div>
+          <p className="mt-3 text-xs text-muted-foreground">
+            Select multiple PNG or JPG files. Processed locally in your browser.
+          </p>
         </section>
 
-        {error && <div className="rounded-md border border-destructive/50 bg-destructive/10 p-4 text-sm text-destructive">{error}</div>}
+        {busy && <p className="text-center text-sm text-muted-foreground">Analyzing…</p>}
 
-        {loading && <p className="text-center text-sm text-muted-foreground">Analyzing…</p>}
+        <div className="space-y-12">
+          {items.map((it, idx) => (
+            <section key={it.id} className="space-y-4">
+              <div className="flex items-baseline justify-between">
+                <h2 className="text-lg font-semibold truncate">
+                  {items.length - idx}. {it.name}
+                </h2>
+                {it.loading && <span className="text-xs text-muted-foreground">Analyzing…</span>}
+              </div>
 
-        {originalUrl && (
-          <section className="space-y-4">
-            <h2 className="text-lg font-semibold">Original</h2>
-            <div className="overflow-hidden rounded-lg border border-border bg-muted">
-              <img src={originalUrl} alt="Uploaded" className="mx-auto max-h-[480px] w-auto" />
-            </div>
-          </section>
-        )}
+              <div className="overflow-hidden rounded-lg border border-border bg-muted">
+                <img src={it.originalUrl} alt={it.name} className="mx-auto max-h-[360px] w-auto" />
+              </div>
 
-        {(unet || deeplab) && (
-          <section className="grid gap-6 md:grid-cols-2">
-            {unet && <ResultCard title="U-Net Analysis" result={unet} accent="text-red-500" />}
-            {deeplab && <ResultCard title="DeepLabV3+ Analysis" result={deeplab} accent="text-emerald-500" />}
-          </section>
-        )}
+              {it.error && (
+                <div className="rounded-md border border-destructive/50 bg-destructive/10 p-3 text-sm text-destructive">
+                  {it.error}
+                </div>
+              )}
+
+              {(it.unet || it.deeplab) && (
+                <div className="grid gap-6 md:grid-cols-2">
+                  {it.unet && <ResultCard title="U-Net Analysis" result={it.unet} accent="text-red-500" />}
+                  {it.deeplab && (
+                    <ResultCard title="DeepLabV3+ Analysis" result={it.deeplab} accent="text-emerald-500" />
+                  )}
+                </div>
+              )}
+            </section>
+          ))}
+        </div>
       </main>
     </div>
   );
