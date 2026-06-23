@@ -88,15 +88,85 @@ function sobel(src: Float32Array, w: number, h: number): Float32Array {
   return out;
 }
 
-// Adaptive threshold based on local mean - good for cracks (dark thin lines)
-function adaptiveDarkMask(gray: Float32Array, w: number, h: number, window: number, bias: number): Uint8Array {
-  const blurred = gaussianBlur(gray, w, h, window);
-  const mask = new Uint8Array(w * h);
-  for (let i = 0; i < gray.length; i++) {
-    // crack pixel = significantly darker than local average
-    if (blurred[i] - gray[i] > bias) mask[i] = 1;
+// Min/max filters (grayscale morphology) — needed for black tophat
+function minFilter(src: Float32Array, w: number, h: number, r: number): Float32Array {
+  const tmp = new Float32Array(w * h);
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let m = Infinity;
+      for (let k = -r; k <= r; k++) {
+        const xx = Math.min(w - 1, Math.max(0, x + k));
+        const v = src[y * w + xx];
+        if (v < m) m = v;
+      }
+      tmp[y * w + x] = m;
+    }
   }
-  return mask;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let m = Infinity;
+      for (let k = -r; k <= r; k++) {
+        const yy = Math.min(h - 1, Math.max(0, y + k));
+        const v = tmp[yy * w + x];
+        if (v < m) m = v;
+      }
+      out[y * w + x] = m;
+    }
+  }
+  return out;
+}
+
+function maxFilter(src: Float32Array, w: number, h: number, r: number): Float32Array {
+  const tmp = new Float32Array(w * h);
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let m = -Infinity;
+      for (let k = -r; k <= r; k++) {
+        const xx = Math.min(w - 1, Math.max(0, x + k));
+        const v = src[y * w + xx];
+        if (v > m) m = v;
+      }
+      tmp[y * w + x] = m;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let m = -Infinity;
+      for (let k = -r; k <= r; k++) {
+        const yy = Math.min(h - 1, Math.max(0, y + k));
+        const v = tmp[yy * w + x];
+        if (v > m) m = v;
+      }
+      out[y * w + x] = m;
+    }
+  }
+  return out;
+}
+
+// Black tophat = closing(img) - img; highlights thin dark structures (cracks)
+function blackTophat(gray: Float32Array, w: number, h: number, r: number): Float32Array {
+  // closing = erode(dilate). For grayscale: min(max(.))
+  const dilated = maxFilter(gray, w, h, r);
+  const closed = minFilter(dilated, w, h, r);
+  const out = new Float32Array(w * h);
+  for (let i = 0; i < gray.length; i++) out[i] = closed[i] - gray[i];
+  return out;
+}
+
+// Per-image contrast normalization so lighting varies less between photos
+function normalize(src: Float32Array): Float32Array {
+  let mn = Infinity, mx = -Infinity;
+  for (let i = 0; i < src.length; i++) {
+    const v = src[i];
+    if (v < mn) mn = v;
+    if (v > mx) mx = v;
+  }
+  const range = Math.max(1e-6, mx - mn);
+  const out = new Float32Array(src.length);
+  for (let i = 0; i < src.length; i++) out[i] = ((src[i] - mn) / range) * 255;
+  return out;
 }
 
 function dilate(mask: Uint8Array, w: number, h: number, r: number): Uint8Array {
@@ -133,8 +203,8 @@ function erode(mask: Uint8Array, w: number, h: number, r: number): Uint8Array {
   return out;
 }
 
-// Remove tiny noise blobs via connected-components area filter
-function removeSmallBlobs(mask: Uint8Array, w: number, h: number, minSize: number): Uint8Array {
+// Keep only blobs that are large AND elongated (cracks are linear, not round)
+function filterBlobs(mask: Uint8Array, w: number, h: number, minSize: number, minElongation: number): Uint8Array {
   const out = new Uint8Array(mask);
   const visited = new Uint8Array(w * h);
   const stack: number[] = [];
@@ -153,8 +223,33 @@ function removeSmallBlobs(mask: Uint8Array, w: number, h: number, minSize: numbe
       if (x < w - 1) stack.push(p + 1);
       if (y > 0) stack.push(p - w);
       if (y < h - 1) stack.push(p + w);
+      // 8-conn helps connect diagonal crack segments
+      if (x > 0 && y > 0) stack.push(p - w - 1);
+      if (x < w - 1 && y > 0) stack.push(p - w + 1);
+      if (x > 0 && y < h - 1) stack.push(p + w - 1);
+      if (x < w - 1 && y < h - 1) stack.push(p + w + 1);
     }
-    if (blob.length < minSize) for (const p of blob) out[p] = 0;
+    let kill = blob.length < minSize;
+    if (!kill && minElongation > 1) {
+      // PCA on blob coords for elongation
+      let mx = 0, my = 0;
+      for (const p of blob) { mx += p % w; my += (p / w) | 0; }
+      mx /= blob.length; my /= blob.length;
+      let sxx = 0, syy = 0, sxy = 0;
+      for (const p of blob) {
+        const dx = (p % w) - mx, dy = ((p / w) | 0) - my;
+        sxx += dx * dx; syy += dy * dy; sxy += dx * dy;
+      }
+      sxx /= blob.length; syy /= blob.length; sxy /= blob.length;
+      const tr = sxx + syy;
+      const det = sxx * syy - sxy * sxy;
+      const disc = Math.max(0, tr * tr / 4 - det);
+      const l1 = tr / 2 + Math.sqrt(disc);
+      const l2 = Math.max(1e-6, tr / 2 - Math.sqrt(disc));
+      const elong = Math.sqrt(l1 / l2);
+      if (elong < minElongation) kill = true;
+    }
+    if (kill) for (const p of blob) out[p] = 0;
   }
   return out;
 }
@@ -178,6 +273,12 @@ function overlay(
   return new ImageData(out, w, h);
 }
 
+// Percentile of a Float32Array (non-mutating-ish: copies once)
+function percentile(arr: Float32Array, p: number): number {
+  const a = Float32Array.from(arr).sort();
+  return a[Math.min(a.length - 1, Math.max(0, Math.floor(a.length * p)))];
+}
+
 async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; deeplab: AnalysisResult }> {
   // resize to max 512 for performance
   const maxDim = 512;
@@ -191,29 +292,65 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   const ctx = canvas.getContext("2d")!;
   ctx.drawImage(img, 0, 0, w, h);
   const imgData = ctx.getImageData(0, 0, w, h);
-  const gray = toGray(imgData.data, w, h);
+  let gray = toGray(imgData.data, w, h);
+
+  // 1. Normalize lighting for cross-image consistency
+  gray = normalize(gray);
+  // mild denoise
+  const smooth = gaussianBlur(gray, w, h, 1);
+
+  // 2. Multi-scale black tophat — emphasises thin dark linear structures
+  const th1 = blackTophat(smooth, w, h, 3);
+  const th2 = blackTophat(smooth, w, h, 6);
+  const tophat = new Float32Array(w * h);
+  for (let i = 0; i < tophat.length; i++) tophat[i] = Math.max(th1[i], th2[i]);
+
+  // 3. Edge confirmation via sobel
+  const edges = sobel(smooth, w, h);
+
+  // Dynamic thresholds based on image statistics (robust across images)
+  const thNorm = normalize(tophat);
+  const tophatThresh = Math.max(35, percentile(thNorm, 0.97));
+  const edgeThresh = Math.max(25, percentile(edges, 0.92));
+
+  // Tophat alone catches thin cracks; edge AND tophat = high-confidence core
+  const tophatMask = new Uint8Array(w * h);
+  const edgeMask = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    if (thNorm[i] > tophatThresh) tophatMask[i] = 1;
+    if (edges[i] > edgeThresh) edgeMask[i] = 1;
+  }
 
   // --- U-Net style: precise thin segmentation ---
-  // adaptive dark detection + edge confirmation + small morphology
-  const darkMask = adaptiveDarkMask(gray, w, h, 6, 10);
-  const blurred = gaussianBlur(gray, w, h, 1);
-  const edges = sobel(blurred, w, h);
-  const edgeMask = new Uint8Array(w * h);
-  // dynamic edge threshold (percentile)
-  const sorted = Float32Array.from(edges).sort();
-  const edgeThresh = sorted[Math.floor(sorted.length * 0.93)] || 30;
-  for (let i = 0; i < edges.length; i++) if (edges[i] > edgeThresh) edgeMask[i] = 1;
+  // High-confidence pixels = tophat AND edge, then keep only elongated blobs
+  const core = new Uint8Array(w * h);
+  for (let i = 0; i < core.length; i++) core[i] = tophatMask[i] & edgeMask[i] ? 1 : 0;
+  let unetMask = dilate(core, w, h, 1);
+  unetMask = filterBlobs(unetMask, w, h, 30, 2.2);
 
-  const combined = new Uint8Array(w * h);
-  for (let i = 0; i < combined.length; i++) combined[i] = darkMask[i] & edgeMask[i] ? 1 : 0;
-
-  let unetMask = dilate(combined, w, h, 1);
-  unetMask = removeSmallBlobs(unetMask, w, h, 25);
-
-  // --- DeepLabV3+ style: smoother, broader region with context ---
-  let deepMask = dilate(unetMask, w, h, 2);
+  // --- DeepLabV3+ style: contextual — grow from unet seeds into the broader tophat region ---
+  // Region growing: any tophat pixel connected to a unet seed
+  let deepMask = new Uint8Array(w * h);
+  const visited = new Uint8Array(w * h);
+  const stack: number[] = [];
+  for (let i = 0; i < unetMask.length; i++) if (unetMask[i]) { stack.push(i); visited[i] = 1; deepMask[i] = 1; }
+  while (stack.length) {
+    const p = stack.pop()!;
+    const x = p % w, y = (p / w) | 0;
+    const neigh = [p - 1, p + 1, p - w, p + w, p - w - 1, p - w + 1, p + w - 1, p + w + 1];
+    for (let n = 0; n < 8; n++) {
+      const q = neigh[n];
+      if (q < 0 || q >= w * h || visited[q]) continue;
+      // stay in image bounds for diagonal lookups
+      const qx = q % w;
+      if (Math.abs(qx - x) > 1) continue;
+      visited[q] = 1;
+      if (tophatMask[q]) { deepMask[q] = 1; stack.push(q); }
+    }
+  }
+  deepMask = dilate(deepMask, w, h, 2);
   deepMask = erode(deepMask, w, h, 1);
-  deepMask = removeSmallBlobs(deepMask, w, h, 40);
+  deepMask = filterBlobs(deepMask, w, h, 50, 1.8);
 
   const countMask = (m: Uint8Array) => {
     let c = 0;
@@ -224,9 +361,9 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   const unetCov = countMask(unetMask) / total;
   const deepCov = countMask(deepMask) / total;
 
-  // crack threshold
-  const unetHas = unetCov > 0.0015;
-  const deepHas = deepCov > 0.002;
+  // crack threshold — require both meaningful area
+  const unetHas = unetCov > 0.0008;
+  const deepHas = deepCov > 0.0012;
 
   const unetImg = overlay(imgData.data, unetHas ? unetMask : new Uint8Array(w * h), w, h, [255, 40, 40]);
   const deepImg = overlay(imgData.data, deepHas ? deepMask : new Uint8Array(w * h), w, h, [40, 220, 120]);
