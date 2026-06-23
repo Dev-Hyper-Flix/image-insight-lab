@@ -213,25 +213,27 @@ function filterBlobs(mask: Uint8Array, w: number, h: number, minSize: number, mi
     stack.length = 0;
     stack.push(i);
     const blob: number[] = [];
+    let minX = w, maxX = 0, minY = h, maxY = 0;
     while (stack.length) {
       const p = stack.pop()!;
       if (visited[p] || !mask[p]) continue;
       visited[p] = 1;
       blob.push(p);
       const x = p % w, y = (p / w) | 0;
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
       if (x > 0) stack.push(p - 1);
       if (x < w - 1) stack.push(p + 1);
       if (y > 0) stack.push(p - w);
       if (y < h - 1) stack.push(p + w);
-      // 8-conn helps connect diagonal crack segments
       if (x > 0 && y > 0) stack.push(p - w - 1);
       if (x < w - 1 && y > 0) stack.push(p - w + 1);
       if (x > 0 && y < h - 1) stack.push(p + w - 1);
       if (x < w - 1 && y < h - 1) stack.push(p + w + 1);
     }
     let kill = blob.length < minSize;
-    if (!kill && minElongation > 1) {
-      // PCA on blob coords for elongation
+    if (!kill) {
+      // PCA on blob coords for elongation + orientation
       let mx = 0, my = 0;
       for (const p of blob) { mx += p % w; my += (p / w) | 0; }
       mx /= blob.length; my /= blob.length;
@@ -248,6 +250,21 @@ function filterBlobs(mask: Uint8Array, w: number, h: number, minSize: number, mi
       const l2 = Math.max(1e-6, tr / 2 - Math.sqrt(disc));
       const elong = Math.sqrt(l1 / l2);
       if (elong < minElongation) kill = true;
+
+      // Reject near-horizontal form-board / seam lines:
+      // principal axis points along (sxx - l1, -sxy) basically; use atan2
+      // angle of major axis (degrees from horizontal)
+      const theta = Math.atan2(2 * sxy, sxx - syy) * 0.5; // radians
+      const angDeg = Math.abs((theta * 180) / Math.PI);
+      const horiz = Math.min(angDeg, 180 - angDeg); // 0 = horizontal
+      const bbW = maxX - minX + 1;
+      const bbH = maxY - minY + 1;
+      // straightness: how thin the bbox is vs its long side
+      const thinness = Math.min(bbW, bbH) / Math.max(bbW, bbH);
+      // form-board seams: nearly horizontal, span large fraction of width, very thin
+      if (!kill && horiz < 12 && bbW > w * 0.35 && thinness < 0.08) kill = true;
+      // discard any blob whose bbox spans >60% of image width AND is mostly horizontal — stain bands
+      if (!kill && horiz < 18 && bbW > w * 0.6) kill = true;
     }
     if (kill) for (const p of blob) out[p] = 0;
   }
@@ -326,7 +343,7 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   const core = new Uint8Array(w * h);
   for (let i = 0; i < core.length; i++) core[i] = tophatMask[i] & edgeMask[i] ? 1 : 0;
   let unetMask = dilate(core, w, h, 1);
-  unetMask = filterBlobs(unetMask, w, h, 30, 2.2);
+  unetMask = filterBlobs(unetMask, w, h, 50, 3.0);
 
   // --- DeepLabV3+ style: contextual — grow from unet seeds into the broader tophat region ---
   // Region growing: any tophat pixel connected to a unet seed
@@ -350,7 +367,7 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   }
   deepMask = dilate(deepMask, w, h, 2);
   deepMask = erode(deepMask, w, h, 1);
-  deepMask = filterBlobs(deepMask, w, h, 50, 1.8);
+  deepMask = filterBlobs(deepMask, w, h, 80, 2.4);
 
   const countMask = (m: Uint8Array) => {
     let c = 0;
@@ -362,8 +379,8 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   const deepCov = countMask(deepMask) / total;
 
   // crack threshold — require both meaningful area
-  const unetHas = unetCov > 0.0008;
-  const deepHas = deepCov > 0.0012;
+  const unetHas = unetCov > 0.0015;
+  const deepHas = deepCov > 0.0025;
 
   const unetImg = overlay(imgData.data, unetHas ? unetMask : new Uint8Array(w * h), w, h, [255, 40, 40]);
   const deepImg = overlay(imgData.data, deepHas ? deepMask : new Uint8Array(w * h), w, h, [40, 220, 120]);
