@@ -8,7 +8,7 @@ export const Route = createFileRoute("/dataset")({
       {
         name: "description",
         content:
-          "Bulk-upload crack and no-crack images, assign labels, filter, and export the dataset manifest.",
+          "Bulk-upload crack and no-crack images with masks, assign labels, filter, and export the dataset manifest.",
       },
     ],
   }),
@@ -23,6 +23,8 @@ type DatasetItem = {
   size: number;
   url: string;
   label: Label;
+  maskName?: string;
+  maskUrl?: string;
 };
 
 const LABELS: Label[] = ["crack", "no-crack", "unlabeled"];
@@ -37,40 +39,109 @@ function formatSize(n: number) {
   return `${(n / 1024 / 1024).toFixed(2)} MB`;
 }
 
+// Strip extension + common mask suffixes so "img1_mask.png" matches "img1.jpg"
+function stem(name: string) {
+  return name
+    .replace(/\.[^.]+$/, "")
+    .replace(/[_-]?(mask|gt|label|seg|segmentation)$/i, "")
+    .toLowerCase();
+}
+
 function DatasetPage() {
   const [items, setItems] = useState<DatasetItem[]>([]);
-  const [filter, setFilter] = useState<Label | "all">("all");
+  const [filter, setFilter] = useState<Label | "all" | "with-mask" | "no-mask">("all");
   const [pendingLabel, setPendingLabel] = useState<Label>("crack");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const inputRef = useRef<HTMLInputElement>(null);
+  const maskInputRef = useRef<HTMLInputElement>(null);
+  const itemMaskInputRef = useRef<HTMLInputElement>(null);
+  const [maskTargetId, setMaskTargetId] = useState<string | null>(null);
 
-  const addFiles = useCallback(
-    (files: File[], label: Label) => {
-      if (!files.length) return;
-      const next: DatasetItem[] = files
-        .filter((f) => f.type.startsWith("image/"))
-        .map((f) => ({
-          id: uid(),
-          name: f.name,
-          size: f.size,
-          url: URL.createObjectURL(f),
-          label,
-        }));
-      setItems((prev) => [...next, ...prev]);
-    },
-    []
-  );
+  const addFiles = useCallback((files: File[], label: Label) => {
+    if (!files.length) return;
+    const next: DatasetItem[] = files
+      .filter((f) => f.type.startsWith("image/"))
+      .map((f) => ({
+        id: uid(),
+        name: f.name,
+        size: f.size,
+        url: URL.createObjectURL(f),
+        label,
+      }));
+    setItems((prev) => [...next, ...prev]);
+  }, []);
+
+  // Bulk-attach masks by matching filename stems
+  const addMasks = useCallback((files: File[]) => {
+    if (!files.length) return;
+    let matched = 0;
+    let unmatched = 0;
+    setItems((prev) => {
+      const next = [...prev];
+      for (const f of files) {
+        if (!f.type.startsWith("image/")) continue;
+        const s = stem(f.name);
+        const idx = next.findIndex((it) => stem(it.name) === s);
+        if (idx === -1) {
+          unmatched++;
+          continue;
+        }
+        const old = next[idx];
+        if (old.maskUrl) URL.revokeObjectURL(old.maskUrl);
+        next[idx] = {
+          ...old,
+          maskName: f.name,
+          maskUrl: URL.createObjectURL(f),
+          label: old.label === "unlabeled" ? "crack" : old.label,
+        };
+        matched++;
+      }
+      return next;
+    });
+    if (typeof window !== "undefined") {
+      window.setTimeout(() => {
+        alert(`Masks attached: ${matched} matched, ${unmatched} unmatched.`);
+      }, 0);
+    }
+  }, []);
+
+  const attachMaskToItem = (id: string, file: File) => {
+    setItems((prev) =>
+      prev.map((it) => {
+        if (it.id !== id) return it;
+        if (it.maskUrl) URL.revokeObjectURL(it.maskUrl);
+        return { ...it, maskName: file.name, maskUrl: URL.createObjectURL(file) };
+      })
+    );
+  };
+
+  const removeMask = (id: string) =>
+    setItems((prev) =>
+      prev.map((it) => {
+        if (it.id !== id) return it;
+        if (it.maskUrl) URL.revokeObjectURL(it.maskUrl);
+        return { ...it, maskName: undefined, maskUrl: undefined };
+      })
+    );
 
   const counts = useMemo(() => {
-    const c = { crack: 0, "no-crack": 0, unlabeled: 0 } as Record<Label, number>;
-    for (const it of items) c[it.label]++;
+    const c = { crack: 0, "no-crack": 0, unlabeled: 0, masks: 0 } as Record<
+      Label | "masks",
+      number
+    >;
+    for (const it of items) {
+      c[it.label]++;
+      if (it.maskUrl) c.masks++;
+    }
     return c;
   }, [items]);
 
-  const visible = useMemo(
-    () => (filter === "all" ? items : items.filter((it) => it.label === filter)),
-    [items, filter]
-  );
+  const visible = useMemo(() => {
+    if (filter === "all") return items;
+    if (filter === "with-mask") return items.filter((it) => !!it.maskUrl);
+    if (filter === "no-mask") return items.filter((it) => !it.maskUrl);
+    return items.filter((it) => it.label === filter);
+  }, [items, filter]);
 
   const setLabel = (id: string, label: Label) =>
     setItems((prev) => prev.map((it) => (it.id === id ? { ...it, label } : it)));
@@ -78,7 +149,10 @@ function DatasetPage() {
   const removeItem = (id: string) =>
     setItems((prev) => {
       const it = prev.find((x) => x.id === id);
-      if (it) URL.revokeObjectURL(it.url);
+      if (it) {
+        URL.revokeObjectURL(it.url);
+        if (it.maskUrl) URL.revokeObjectURL(it.maskUrl);
+      }
       return prev.filter((x) => x.id !== id);
     });
 
@@ -90,8 +164,7 @@ function DatasetPage() {
       return n;
     });
 
-  const selectAllVisible = () =>
-    setSelected(new Set(visible.map((v) => v.id)));
+  const selectAllVisible = () => setSelected(new Set(visible.map((v) => v.id)));
   const clearSelection = () => setSelected(new Set());
 
   const bulkLabel = (label: Label) => {
@@ -104,8 +177,10 @@ function DatasetPage() {
     setItems((prev) => {
       const keep: DatasetItem[] = [];
       for (const it of prev) {
-        if (selected.has(it.id)) URL.revokeObjectURL(it.url);
-        else keep.push(it);
+        if (selected.has(it.id)) {
+          URL.revokeObjectURL(it.url);
+          if (it.maskUrl) URL.revokeObjectURL(it.maskUrl);
+        } else keep.push(it);
       }
       return keep;
     });
@@ -113,7 +188,10 @@ function DatasetPage() {
   };
 
   const clearAll = () => {
-    items.forEach((it) => URL.revokeObjectURL(it.url));
+    items.forEach((it) => {
+      URL.revokeObjectURL(it.url);
+      if (it.maskUrl) URL.revokeObjectURL(it.maskUrl);
+    });
     setItems([]);
     clearSelection();
   };
@@ -123,7 +201,13 @@ function DatasetPage() {
       exportedAt: new Date().toISOString(),
       total: items.length,
       counts,
-      items: items.map(({ id, name, size, label }) => ({ id, name, size, label })),
+      items: items.map(({ id, name, size, label, maskName }) => ({
+        id,
+        name,
+        size,
+        label,
+        mask: maskName ?? null,
+      })),
     };
     const blob = new Blob([JSON.stringify(manifest, null, 2)], {
       type: "application/json",
@@ -144,7 +228,8 @@ function DatasetPage() {
             <div>
               <h1 className="text-3xl font-semibold tracking-tight">Dataset Uploader</h1>
               <p className="mt-2 text-sm text-muted-foreground">
-                Bulk-upload images, assign <span className="font-medium">crack</span> /{" "}
+                Bulk-upload images and matching segmentation masks, assign{" "}
+                <span className="font-medium">crack</span> /{" "}
                 <span className="font-medium">no-crack</span> labels, filter, and export a manifest
                 for training.
               </p>
@@ -174,6 +259,30 @@ function DatasetPage() {
               e.target.value = "";
             }}
           />
+          <input
+            ref={maskInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              const fs = Array.from(e.target.files ?? []);
+              addMasks(fs);
+              e.target.value = "";
+            }}
+          />
+          <input
+            ref={itemMaskInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f && maskTargetId) attachMaskToItem(maskTargetId, f);
+              setMaskTargetId(null);
+              e.target.value = "";
+            }}
+          />
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-sm font-medium">Upload as:</span>
             {(["crack", "no-crack", "unlabeled"] as Label[]).map((l) => (
@@ -187,12 +296,20 @@ function DatasetPage() {
                 <LabelBadge label={l} />
               </label>
             ))}
-            <div className="ml-auto flex gap-2">
+            <div className="ml-auto flex flex-wrap gap-2">
               <button
                 onClick={() => inputRef.current?.click()}
                 className="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90"
               >
                 Add images
+              </button>
+              <button
+                onClick={() => maskInputRef.current?.click()}
+                disabled={items.length === 0}
+                className="rounded-md border border-border px-4 py-2 text-sm hover:bg-muted disabled:opacity-50"
+                title="Match by filename stem (e.g. img1.jpg ↔ img1_mask.png)"
+              >
+                Add masks
               </button>
               {items.length > 0 && (
                 <>
@@ -213,7 +330,10 @@ function DatasetPage() {
             </div>
           </div>
           <p className="mt-3 text-xs text-muted-foreground">
-            Tip: switch the radio before uploading to bulk-label a whole folder at once.
+            Tip: upload images first, then bulk-add masks — they auto-match by filename stem (e.g.{" "}
+            <code className="rounded bg-muted px-1">img1.jpg</code> ↔{" "}
+            <code className="rounded bg-muted px-1">img1_mask.png</code>). You can also attach a
+            mask per image below.
           </p>
         </section>
 
@@ -223,10 +343,11 @@ function DatasetPage() {
             Total <span className="font-semibold text-foreground">{items.length}</span> · crack{" "}
             <span className="font-semibold text-foreground">{counts.crack}</span> · no-crack{" "}
             <span className="font-semibold text-foreground">{counts["no-crack"]}</span> · unlabeled{" "}
-            <span className="font-semibold text-foreground">{counts.unlabeled}</span>
+            <span className="font-semibold text-foreground">{counts.unlabeled}</span> · with mask{" "}
+            <span className="font-semibold text-foreground">{counts.masks}</span>
           </div>
           <div className="ml-auto flex flex-wrap gap-2">
-            {(["all", ...LABELS] as const).map((f) => (
+            {(["all", ...LABELS, "with-mask", "no-mask"] as const).map((f) => (
               <button
                 key={f}
                 onClick={() => setFilter(f)}
@@ -245,9 +366,7 @@ function DatasetPage() {
         {/* Bulk actions */}
         {visible.length > 0 && (
           <section className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-muted/40 p-3 text-sm">
-            <span className="font-medium">
-              {selected.size} selected
-            </span>
+            <span className="font-medium">{selected.size} selected</span>
             <button
               onClick={selectAllVisible}
               className="rounded border border-border bg-background px-2 py-1 text-xs hover:bg-muted"
@@ -304,13 +423,32 @@ function DatasetPage() {
                   >
                     {isSel ? "✓" : "○"}
                   </button>
-                  <div className="aspect-square w-full bg-muted">
-                    <img
-                      src={it.url}
-                      alt={it.name}
-                      className="h-full w-full object-cover"
-                      loading="lazy"
-                    />
+                  <div className="grid grid-cols-2 gap-px bg-border">
+                    <div className="aspect-square bg-muted">
+                      <img
+                        src={it.url}
+                        alt={it.name}
+                        className="h-full w-full object-cover"
+                        loading="lazy"
+                      />
+                    </div>
+                    <div className="relative aspect-square bg-muted">
+                      {it.maskUrl ? (
+                        <img
+                          src={it.maskUrl}
+                          alt={`${it.name} mask`}
+                          className="h-full w-full object-cover"
+                          loading="lazy"
+                        />
+                      ) : (
+                        <div className="flex h-full w-full items-center justify-center text-[10px] text-muted-foreground">
+                          no mask
+                        </div>
+                      )}
+                      <span className="absolute left-1 top-1 rounded bg-background/80 px-1 text-[9px] uppercase tracking-wide">
+                        mask
+                      </span>
+                    </div>
                   </div>
                   <div className="space-y-2 p-2">
                     <p className="truncate text-xs" title={it.name}>
@@ -328,6 +466,26 @@ function DatasetPage() {
                         </option>
                       ))}
                     </select>
+                    <div className="flex gap-1">
+                      <button
+                        onClick={() => {
+                          setMaskTargetId(it.id);
+                          itemMaskInputRef.current?.click();
+                        }}
+                        className="flex-1 rounded border border-border px-1.5 py-1 text-xs hover:bg-muted"
+                      >
+                        {it.maskUrl ? "Replace mask" : "Add mask"}
+                      </button>
+                      {it.maskUrl && (
+                        <button
+                          onClick={() => removeMask(it.id)}
+                          className="rounded border border-border px-1.5 py-1 text-xs hover:bg-muted"
+                          title="Remove mask"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
                     <button
                       onClick={() => removeItem(it.id)}
                       className="w-full rounded border border-border px-1.5 py-1 text-xs hover:bg-muted"
@@ -350,8 +508,8 @@ function LabelBadge({ label }: { label: Label }) {
     label === "crack"
       ? "bg-red-500/15 text-red-500 border-red-500/30"
       : label === "no-crack"
-      ? "bg-emerald-500/15 text-emerald-500 border-emerald-500/30"
-      : "bg-muted text-muted-foreground border-border";
+        ? "bg-emerald-500/15 text-emerald-500 border-emerald-500/30"
+        : "bg-muted text-muted-foreground border-border";
   return (
     <span className={`rounded-full border px-2 py-0.5 text-xs font-medium ${cls}`}>{label}</span>
   );
