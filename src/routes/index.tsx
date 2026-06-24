@@ -1,4 +1,4 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, Link } from "@tanstack/react-router";
 import { useCallback, useRef, useState } from "react";
 
 export const Route = createFileRoute("/")({
@@ -435,11 +435,21 @@ function Index() {
     <div className="min-h-screen bg-background text-foreground">
       <header className="border-b border-border">
         <div className="mx-auto max-w-6xl px-6 py-8">
-          <h1 className="text-3xl font-semibold tracking-tight">Crack Detection Analyzer</h1>
-          <p className="mt-2 text-sm text-muted-foreground">
-            Upload one or more surface images. Each is analyzed with U-Net (precise) and DeepLabV3+
-            (contextual) inspired passes. If none are found, the result reports "No crack".
-          </p>
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <h1 className="text-3xl font-semibold tracking-tight">Crack Detection Analyzer</h1>
+              <p className="mt-2 text-sm text-muted-foreground">
+                Upload one or more surface images. Each is analyzed with U-Net (precise) and DeepLabV3+
+                (contextual) inspired passes. If none are found, the result reports "No crack".
+              </p>
+            </div>
+            <Link
+              to="/dataset"
+              className="shrink-0 rounded-md border border-border px-3 py-2 text-sm hover:bg-muted"
+            >
+              Dataset uploader →
+            </Link>
+          </div>
         </div>
       </header>
 
