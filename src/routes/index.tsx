@@ -617,7 +617,7 @@ function Stat({ label, value, accent }: { label: string; value: string; accent?:
       <div className={`mt-1 text-2xl font-semibold ${accent ? "text-primary" : ""}`}>{value}</div>
     </div>
   );
-
+}
 
 function ResultCard({ title, result, accent }: { title: string; result: AnalysisResult; accent: string }) {
   return (
@@ -634,5 +634,5 @@ function ResultCard({ title, result, accent }: { title: string; result: Analysis
     </div>
   );
 }
-}
+
 
