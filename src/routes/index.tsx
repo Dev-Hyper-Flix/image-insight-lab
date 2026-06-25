@@ -432,13 +432,6 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   // crack threshold — lower so faint hairline cracks on asphalt register
   const unetHas = unetCov > 0.0004;
   const deepHas = deepCov > 0.0007;
-  const total = w * h;
-  const unetCov = countMask(unetMask) / total;
-  const deepCov = countMask(deepMask) / total;
-
-  // crack threshold — require both meaningful area
-  const unetHas = unetCov > 0.0008;
-  const deepHas = deepCov > 0.0012;
 
   const unetImg = overlay(imgData.data, unetHas ? unetMask : new Uint8Array(w * h), w, h, [255, 40, 40]);
   const deepImg = overlay(imgData.data, deepHas ? deepMask : new Uint8Array(w * h), w, h, [40, 220, 120]);
