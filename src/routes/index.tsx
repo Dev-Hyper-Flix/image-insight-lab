@@ -493,7 +493,17 @@ function Index() {
       </header>
 
       <main className="mx-auto max-w-6xl px-6 py-10 space-y-10">
-        <section className="rounded-xl border border-dashed border-border p-8 text-center">
+        <section
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={onDrop}
+          className={`rounded-xl border-2 border-dashed p-8 text-center transition-colors ${
+            dragOver ? "border-primary bg-primary/5" : "border-border"
+          }`}
+        >
           <input
             ref={inputRef}
             type="file"
@@ -525,21 +535,50 @@ function Index() {
             )}
           </div>
           <p className="mt-3 text-xs text-muted-foreground">
-            Select multiple PNG or JPG files. Processed locally in your browser.
+            {dragOver
+              ? "Drop to analyze"
+              : "Drag & drop images here, or click to select. Handles 10+ images in parallel batches."}
           </p>
         </section>
 
-        {busy && <p className="text-center text-sm text-muted-foreground">Analyzing…</p>}
+        {items.length > 0 && (() => {
+          const done = items.filter((x) => !x.loading && !x.error);
+          const avg = done.length
+            ? done.reduce((s, x) => s + x.confidence, 0) / done.length
+            : 0;
+          const cracks = done.filter((x) => x.unet?.hasCrack || x.deeplab?.hasCrack).length;
+          return (
+            <section className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <Stat label="Images" value={String(items.length)} />
+              <Stat label="Analyzed" value={`${done.length}/${items.length}`} />
+              <Stat label="Cracks detected" value={String(cracks)} />
+              <Stat
+                label="Model accuracy"
+                value={done.length ? `${(avg * 100).toFixed(1)}%` : "—"}
+                accent
+              />
+            </section>
+          );
+        })()}
+
+        {busy && <p className="text-center text-sm text-muted-foreground">Analyzing in parallel…</p>}
 
         <div className="space-y-12">
           {items.map((it, idx) => (
             <section key={it.id} className="space-y-4">
-              <div className="flex items-baseline justify-between">
+              <div className="flex items-baseline justify-between gap-3">
                 <h2 className="text-lg font-semibold truncate">
                   {items.length - idx}. {it.name}
                 </h2>
-                {it.loading && <span className="text-xs text-muted-foreground">Analyzing…</span>}
+                {it.loading ? (
+                  <span className="text-xs text-muted-foreground">Analyzing…</span>
+                ) : !it.error ? (
+                  <span className="shrink-0 rounded-full bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary">
+                    Confidence {(it.confidence * 100).toFixed(1)}%
+                  </span>
+                ) : null}
               </div>
+
 
               <div className="overflow-hidden rounded-lg border border-border bg-muted">
                 <img src={it.originalUrl} alt={it.name} className="mx-auto max-h-[360px] w-auto" />
