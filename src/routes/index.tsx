@@ -418,13 +418,20 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   }
   deepMask = dilate(deepMask, w, h, 2);
   deepMask = erode(deepMask, w, h, 1);
-  deepMask = filterBlobs(deepMask, w, h, 50, 1.8);
+  deepMask = filterBlobs(deepMask, w, h, 35, 1.5);
 
   const countMask = (m: Uint8Array) => {
     let c = 0;
     for (let i = 0; i < m.length; i++) if (m[i]) c++;
     return c;
   };
+  const total = w * h;
+  const unetCov = countMask(unetMask) / total;
+  const deepCov = countMask(deepMask) / total;
+
+  // crack threshold — lower so faint hairline cracks on asphalt register
+  const unetHas = unetCov > 0.0004;
+  const deepHas = deepCov > 0.0007;
   const total = w * h;
   const unetCov = countMask(unetMask) / total;
   const deepCov = countMask(deepMask) / total;
