@@ -155,6 +155,66 @@ function blackTophat(gray: Float32Array, w: number, h: number, r: number): Float
   return out;
 }
 
+// Linear (oriented) min/max along a direction — used to build line-shaped SE.
+// Sampling L offsets [-r..r] along (dx,dy). A crack along direction θ will be
+// "filled" by closing with an SE along θ (small tophat), but NOT filled by an
+// SE perpendicular to θ (large tophat). Round speckles get filled by every
+// orientation, so taking max-over-orientations highlights line-like cracks
+// and suppresses isotropic aggregate texture.
+function lineMax(src: Float32Array, w: number, h: number, r: number, dx: number, dy: number): Float32Array {
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let m = -Infinity;
+      for (let k = -r; k <= r; k++) {
+        const xx = Math.min(w - 1, Math.max(0, x + Math.round(dx * k)));
+        const yy = Math.min(h - 1, Math.max(0, y + Math.round(dy * k)));
+        const v = src[yy * w + xx];
+        if (v > m) m = v;
+      }
+      out[y * w + x] = m;
+    }
+  }
+  return out;
+}
+function lineMin(src: Float32Array, w: number, h: number, r: number, dx: number, dy: number): Float32Array {
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let m = Infinity;
+      for (let k = -r; k <= r; k++) {
+        const xx = Math.min(w - 1, Math.max(0, x + Math.round(dx * k)));
+        const yy = Math.min(h - 1, Math.max(0, y + Math.round(dy * k)));
+        const v = src[yy * w + xx];
+        if (v < m) m = v;
+      }
+      out[y * w + x] = m;
+    }
+  }
+  return out;
+}
+
+// Directional black tophat: max response over 4 orientations of line-SE closings.
+// Strong on thin dark linear structures (cracks), weak on round dark speckles.
+function directionalTophat(gray: Float32Array, w: number, h: number, r: number): Float32Array {
+  const angles: [number, number][] = [
+    [1, 0],                                      // 0°
+    [Math.SQRT1_2, Math.SQRT1_2],                // 45°
+    [0, 1],                                      // 90°
+    [Math.SQRT1_2, -Math.SQRT1_2],               // 135°
+  ];
+  const out = new Float32Array(w * h);
+  for (const [dx, dy] of angles) {
+    const dil = lineMax(gray, w, h, r, dx, dy);
+    const closed = lineMin(dil, w, h, r, dx, dy);
+    for (let i = 0; i < out.length; i++) {
+      const v = closed[i] - gray[i];
+      if (v > out[i]) out[i] = v;
+    }
+  }
+  return out;
+}
+
 // Per-image contrast normalization so lighting varies less between photos
 function normalize(src: Float32Array): Float32Array {
   let mn = Infinity, mx = -Infinity;
