@@ -634,3 +634,5 @@ function ResultCard({ title, result, accent }: { title: string; result: Analysis
     </div>
   );
 }
+}
+
