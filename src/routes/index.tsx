@@ -356,22 +356,29 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
 
   // 1. Normalize lighting for cross-image consistency
   gray = normalize(gray);
-  // mild denoise
-  const smooth = gaussianBlur(gray, w, h, 1);
+  // Stronger denoise to suppress coarse aggregate texture (was radius 1).
+  const smooth = gaussianBlur(gray, w, h, 2);
 
-  // 2. Multi-scale black tophat — emphasises thin dark linear structures
-  const th1 = blackTophat(smooth, w, h, 3);
-  const th2 = blackTophat(smooth, w, h, 6);
+  // 2. Directional (line-shaped) black tophat at two scales — responds to thin
+  // dark linear structures (cracks) while suppressing round dark speckles from
+  // asphalt aggregate. Falls back to combined isotropic tophat for robustness.
+  const dir1 = directionalTophat(smooth, w, h, 5);
+  const dir2 = directionalTophat(smooth, w, h, 9);
+  const iso = blackTophat(smooth, w, h, 4);
   const tophat = new Float32Array(w * h);
-  for (let i = 0; i < tophat.length; i++) tophat[i] = Math.max(th1[i], th2[i]);
+  for (let i = 0; i < tophat.length; i++) {
+    // Directional dominates; isotropic only fills in when directional agrees.
+    const d = Math.max(dir1[i], dir2[i]);
+    tophat[i] = d + 0.35 * Math.min(d, iso[i]);
+  }
 
   // 3. Edge confirmation via sobel
   const edges = sobel(smooth, w, h);
 
-  // Dynamic thresholds based on image statistics (robust across images)
+  // Dynamic thresholds — looser to catch faint cracks on textured surfaces.
   const thNorm = normalize(tophat);
-  const tophatThresh = Math.max(35, percentile(thNorm, 0.97));
-  const edgeThresh = Math.max(25, percentile(edges, 0.92));
+  const tophatThresh = Math.max(28, percentile(thNorm, 0.94));
+  const edgeThresh = Math.max(18, percentile(edges, 0.88));
 
   // Tophat alone catches thin cracks; edge AND tophat = high-confidence core
   const tophatMask = new Uint8Array(w * h);
@@ -386,7 +393,8 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   const core = new Uint8Array(w * h);
   for (let i = 0; i < core.length; i++) core[i] = tophatMask[i] & edgeMask[i] ? 1 : 0;
   let unetMask = dilate(core, w, h, 1);
-  unetMask = filterBlobs(unetMask, w, h, 30, 2.2);
+  // Lower size + elongation thresholds so fragmented cracks on rough asphalt survive.
+  unetMask = filterBlobs(unetMask, w, h, 18, 1.7);
 
   // --- DeepLabV3+ style: contextual — grow from unet seeds into the broader tophat region ---
   // Region growing: any tophat pixel connected to a unet seed
