@@ -606,6 +606,19 @@ function Index() {
   );
 }
 
+function Stat({ label, value, accent }: { label: string; value: string; accent?: boolean }) {
+  return (
+    <div
+      className={`rounded-lg border p-4 ${
+        accent ? "border-primary/40 bg-primary/5" : "border-border bg-card"
+      }`}
+    >
+      <div className="text-xs uppercase tracking-wide text-muted-foreground">{label}</div>
+      <div className={`mt-1 text-2xl font-semibold ${accent ? "text-primary" : ""}`}>{value}</div>
+    </div>
+  );
+
+
 function ResultCard({ title, result, accent }: { title: string; result: AnalysisResult; accent: string }) {
   return (
     <div className="overflow-hidden rounded-lg border border-border bg-card">
