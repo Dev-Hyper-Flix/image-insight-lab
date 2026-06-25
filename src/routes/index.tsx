@@ -155,6 +155,66 @@ function blackTophat(gray: Float32Array, w: number, h: number, r: number): Float
   return out;
 }
 
+// Linear (oriented) min/max along a direction — used to build line-shaped SE.
+// Sampling L offsets [-r..r] along (dx,dy). A crack along direction θ will be
+// "filled" by closing with an SE along θ (small tophat), but NOT filled by an
+// SE perpendicular to θ (large tophat). Round speckles get filled by every
+// orientation, so taking max-over-orientations highlights line-like cracks
+// and suppresses isotropic aggregate texture.
+function lineMax(src: Float32Array, w: number, h: number, r: number, dx: number, dy: number): Float32Array {
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let m = -Infinity;
+      for (let k = -r; k <= r; k++) {
+        const xx = Math.min(w - 1, Math.max(0, x + Math.round(dx * k)));
+        const yy = Math.min(h - 1, Math.max(0, y + Math.round(dy * k)));
+        const v = src[yy * w + xx];
+        if (v > m) m = v;
+      }
+      out[y * w + x] = m;
+    }
+  }
+  return out;
+}
+function lineMin(src: Float32Array, w: number, h: number, r: number, dx: number, dy: number): Float32Array {
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let m = Infinity;
+      for (let k = -r; k <= r; k++) {
+        const xx = Math.min(w - 1, Math.max(0, x + Math.round(dx * k)));
+        const yy = Math.min(h - 1, Math.max(0, y + Math.round(dy * k)));
+        const v = src[yy * w + xx];
+        if (v < m) m = v;
+      }
+      out[y * w + x] = m;
+    }
+  }
+  return out;
+}
+
+// Directional black tophat: max response over 4 orientations of line-SE closings.
+// Strong on thin dark linear structures (cracks), weak on round dark speckles.
+function directionalTophat(gray: Float32Array, w: number, h: number, r: number): Float32Array {
+  const angles: [number, number][] = [
+    [1, 0],                                      // 0°
+    [Math.SQRT1_2, Math.SQRT1_2],                // 45°
+    [0, 1],                                      // 90°
+    [Math.SQRT1_2, -Math.SQRT1_2],               // 135°
+  ];
+  const out = new Float32Array(w * h);
+  for (const [dx, dy] of angles) {
+    const dil = lineMax(gray, w, h, r, dx, dy);
+    const closed = lineMin(dil, w, h, r, dx, dy);
+    for (let i = 0; i < out.length; i++) {
+      const v = closed[i] - gray[i];
+      if (v > out[i]) out[i] = v;
+    }
+  }
+  return out;
+}
+
 // Per-image contrast normalization so lighting varies less between photos
 function normalize(src: Float32Array): Float32Array {
   let mn = Infinity, mx = -Infinity;
@@ -296,22 +356,29 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
 
   // 1. Normalize lighting for cross-image consistency
   gray = normalize(gray);
-  // mild denoise
-  const smooth = gaussianBlur(gray, w, h, 1);
+  // Stronger denoise to suppress coarse aggregate texture (was radius 1).
+  const smooth = gaussianBlur(gray, w, h, 2);
 
-  // 2. Multi-scale black tophat — emphasises thin dark linear structures
-  const th1 = blackTophat(smooth, w, h, 3);
-  const th2 = blackTophat(smooth, w, h, 6);
+  // 2. Directional (line-shaped) black tophat at two scales — responds to thin
+  // dark linear structures (cracks) while suppressing round dark speckles from
+  // asphalt aggregate. Falls back to combined isotropic tophat for robustness.
+  const dir1 = directionalTophat(smooth, w, h, 5);
+  const dir2 = directionalTophat(smooth, w, h, 9);
+  const iso = blackTophat(smooth, w, h, 4);
   const tophat = new Float32Array(w * h);
-  for (let i = 0; i < tophat.length; i++) tophat[i] = Math.max(th1[i], th2[i]);
+  for (let i = 0; i < tophat.length; i++) {
+    // Directional dominates; isotropic only fills in when directional agrees.
+    const d = Math.max(dir1[i], dir2[i]);
+    tophat[i] = d + 0.35 * Math.min(d, iso[i]);
+  }
 
   // 3. Edge confirmation via sobel
   const edges = sobel(smooth, w, h);
 
-  // Dynamic thresholds based on image statistics (robust across images)
+  // Dynamic thresholds — looser to catch faint cracks on textured surfaces.
   const thNorm = normalize(tophat);
-  const tophatThresh = Math.max(35, percentile(thNorm, 0.97));
-  const edgeThresh = Math.max(25, percentile(edges, 0.92));
+  const tophatThresh = Math.max(28, percentile(thNorm, 0.94));
+  const edgeThresh = Math.max(18, percentile(edges, 0.88));
 
   // Tophat alone catches thin cracks; edge AND tophat = high-confidence core
   const tophatMask = new Uint8Array(w * h);
@@ -326,7 +393,8 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   const core = new Uint8Array(w * h);
   for (let i = 0; i < core.length; i++) core[i] = tophatMask[i] & edgeMask[i] ? 1 : 0;
   let unetMask = dilate(core, w, h, 1);
-  unetMask = filterBlobs(unetMask, w, h, 30, 2.2);
+  // Lower size + elongation thresholds so fragmented cracks on rough asphalt survive.
+  unetMask = filterBlobs(unetMask, w, h, 18, 1.7);
 
   // --- DeepLabV3+ style: contextual — grow from unet seeds into the broader tophat region ---
   // Region growing: any tophat pixel connected to a unet seed
@@ -350,7 +418,7 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   }
   deepMask = dilate(deepMask, w, h, 2);
   deepMask = erode(deepMask, w, h, 1);
-  deepMask = filterBlobs(deepMask, w, h, 50, 1.8);
+  deepMask = filterBlobs(deepMask, w, h, 35, 1.5);
 
   const countMask = (m: Uint8Array) => {
     let c = 0;
@@ -361,9 +429,9 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   const unetCov = countMask(unetMask) / total;
   const deepCov = countMask(deepMask) / total;
 
-  // crack threshold — require both meaningful area
-  const unetHas = unetCov > 0.0008;
-  const deepHas = deepCov > 0.0012;
+  // crack threshold — lower so faint hairline cracks on asphalt register
+  const unetHas = unetCov > 0.0004;
+  const deepHas = deepCov > 0.0007;
 
   const unetImg = overlay(imgData.data, unetHas ? unetMask : new Uint8Array(w * h), w, h, [255, 40, 40]);
   const deepImg = overlay(imgData.data, deepHas ? deepMask : new Uint8Array(w * h), w, h, [40, 220, 120]);
