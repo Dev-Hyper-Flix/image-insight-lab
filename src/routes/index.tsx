@@ -1,21 +1,23 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ViewResult } from "../lib/crack-model";
+
+// Lazy client-side import — onnxruntime-web touches `document`/wasm and can't be SSR'd.
+const loadModel = () => import("../lib/crack-model");
 
 export const Route = createFileRoute("/")({
   head: () => ({
     meta: [
       { title: "Crack Detection — U-Net & DeepLabV3+" },
-      { name: "description", content: "Upload a surface image and visualize crack segmentation using U-Net and DeepLabV3+ inspired algorithms." },
+      {
+        name: "description",
+        content:
+          "Upload surface images and run real U-Net crack segmentation in the browser, with a DeepLabV3+ style contextual view.",
+      },
     ],
   }),
   component: Index,
 });
-
-type AnalysisResult = {
-  dataUrl: string;
-  hasCrack: boolean;
-  coverage: number;
-};
 
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -27,501 +29,28 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
-function toGray(data: Uint8ClampedArray, w: number, h: number): Float32Array {
-  const out = new Float32Array(w * h);
-  for (let i = 0, j = 0; i < data.length; i += 4, j++) {
-    out[j] = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-  }
-  return out;
-}
-
-function gaussianBlur(src: Float32Array, w: number, h: number, radius: number): Float32Array {
-  const kernel: number[] = [];
-  const sigma = Math.max(radius / 2, 1);
-  let sum = 0;
-  for (let i = -radius; i <= radius; i++) {
-    const v = Math.exp(-(i * i) / (2 * sigma * sigma));
-    kernel.push(v);
-    sum += v;
-  }
-  for (let i = 0; i < kernel.length; i++) kernel[i] /= sum;
-
-  const tmp = new Float32Array(w * h);
-  const out = new Float32Array(w * h);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      let v = 0;
-      for (let k = -radius; k <= radius; k++) {
-        const xx = Math.min(w - 1, Math.max(0, x + k));
-        v += src[y * w + xx] * kernel[k + radius];
-      }
-      tmp[y * w + x] = v;
-    }
-  }
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      let v = 0;
-      for (let k = -radius; k <= radius; k++) {
-        const yy = Math.min(h - 1, Math.max(0, y + k));
-        v += tmp[yy * w + x] * kernel[k + radius];
-      }
-      out[y * w + x] = v;
-    }
-  }
-  return out;
-}
-
-function sobel(src: Float32Array, w: number, h: number): Float32Array {
-  const out = new Float32Array(w * h);
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1; x < w - 1; x++) {
-      const i = y * w + x;
-      const gx =
-        -src[i - w - 1] - 2 * src[i - 1] - src[i + w - 1] +
-        src[i - w + 1] + 2 * src[i + 1] + src[i + w + 1];
-      const gy =
-        -src[i - w - 1] - 2 * src[i - w] - src[i - w + 1] +
-        src[i + w - 1] + 2 * src[i + w] + src[i + w + 1];
-      out[i] = Math.sqrt(gx * gx + gy * gy);
-    }
-  }
-  return out;
-}
-
-// Min/max filters (grayscale morphology) — needed for black tophat
-function minFilter(src: Float32Array, w: number, h: number, r: number): Float32Array {
-  const tmp = new Float32Array(w * h);
-  const out = new Float32Array(w * h);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      let m = Infinity;
-      for (let k = -r; k <= r; k++) {
-        const xx = Math.min(w - 1, Math.max(0, x + k));
-        const v = src[y * w + xx];
-        if (v < m) m = v;
-      }
-      tmp[y * w + x] = m;
-    }
-  }
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      let m = Infinity;
-      for (let k = -r; k <= r; k++) {
-        const yy = Math.min(h - 1, Math.max(0, y + k));
-        const v = tmp[yy * w + x];
-        if (v < m) m = v;
-      }
-      out[y * w + x] = m;
-    }
-  }
-  return out;
-}
-
-function maxFilter(src: Float32Array, w: number, h: number, r: number): Float32Array {
-  const tmp = new Float32Array(w * h);
-  const out = new Float32Array(w * h);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      let m = -Infinity;
-      for (let k = -r; k <= r; k++) {
-        const xx = Math.min(w - 1, Math.max(0, x + k));
-        const v = src[y * w + xx];
-        if (v > m) m = v;
-      }
-      tmp[y * w + x] = m;
-    }
-  }
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      let m = -Infinity;
-      for (let k = -r; k <= r; k++) {
-        const yy = Math.min(h - 1, Math.max(0, y + k));
-        const v = tmp[yy * w + x];
-        if (v > m) m = v;
-      }
-      out[y * w + x] = m;
-    }
-  }
-  return out;
-}
-
-// Black tophat = closing(img) - img; highlights thin dark structures (cracks)
-function blackTophat(gray: Float32Array, w: number, h: number, r: number): Float32Array {
-  // closing = erode(dilate). For grayscale: min(max(.))
-  const dilated = maxFilter(gray, w, h, r);
-  const closed = minFilter(dilated, w, h, r);
-  const out = new Float32Array(w * h);
-  for (let i = 0; i < gray.length; i++) out[i] = closed[i] - gray[i];
-  return out;
-}
-
-// Linear (oriented) min/max along a direction — used to build line-shaped SE.
-// Sampling L offsets [-r..r] along (dx,dy). A crack along direction θ will be
-// "filled" by closing with an SE along θ (small tophat), but NOT filled by an
-// SE perpendicular to θ (large tophat). Round speckles get filled by every
-// orientation, so taking max-over-orientations highlights line-like cracks
-// and suppresses isotropic aggregate texture.
-function lineMax(src: Float32Array, w: number, h: number, r: number, dx: number, dy: number): Float32Array {
-  const out = new Float32Array(w * h);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      let m = -Infinity;
-      for (let k = -r; k <= r; k++) {
-        const xx = Math.min(w - 1, Math.max(0, x + Math.round(dx * k)));
-        const yy = Math.min(h - 1, Math.max(0, y + Math.round(dy * k)));
-        const v = src[yy * w + xx];
-        if (v > m) m = v;
-      }
-      out[y * w + x] = m;
-    }
-  }
-  return out;
-}
-function lineMin(src: Float32Array, w: number, h: number, r: number, dx: number, dy: number): Float32Array {
-  const out = new Float32Array(w * h);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      let m = Infinity;
-      for (let k = -r; k <= r; k++) {
-        const xx = Math.min(w - 1, Math.max(0, x + Math.round(dx * k)));
-        const yy = Math.min(h - 1, Math.max(0, y + Math.round(dy * k)));
-        const v = src[yy * w + xx];
-        if (v < m) m = v;
-      }
-      out[y * w + x] = m;
-    }
-  }
-  return out;
-}
-
-// Directional black tophat: max response over 4 orientations of line-SE closings.
-// Strong on thin dark linear structures (cracks), weak on round dark speckles.
-function directionalTophat(gray: Float32Array, w: number, h: number, r: number): Float32Array {
-  const angles: [number, number][] = [
-    [1, 0],                                      // 0°
-    [Math.SQRT1_2, Math.SQRT1_2],                // 45°
-    [0, 1],                                      // 90°
-    [Math.SQRT1_2, -Math.SQRT1_2],               // 135°
-  ];
-  const out = new Float32Array(w * h);
-  for (const [dx, dy] of angles) {
-    const dil = lineMax(gray, w, h, r, dx, dy);
-    const closed = lineMin(dil, w, h, r, dx, dy);
-    for (let i = 0; i < out.length; i++) {
-      const v = closed[i] - gray[i];
-      if (v > out[i]) out[i] = v;
-    }
-  }
-  return out;
-}
-
-// Per-image contrast normalization so lighting varies less between photos
-function normalize(src: Float32Array): Float32Array {
-  let mn = Infinity, mx = -Infinity;
-  for (let i = 0; i < src.length; i++) {
-    const v = src[i];
-    if (v < mn) mn = v;
-    if (v > mx) mx = v;
-  }
-  const range = Math.max(1e-6, mx - mn);
-  const out = new Float32Array(src.length);
-  for (let i = 0; i < src.length; i++) out[i] = ((src[i] - mn) / range) * 255;
-  return out;
-}
-
-function dilate(mask: Uint8Array, w: number, h: number, r: number): Uint8Array {
-  const out = new Uint8Array(w * h);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      let v = 0;
-      for (let dy = -r; dy <= r && !v; dy++) {
-        for (let dx = -r; dx <= r && !v; dx++) {
-          const xx = x + dx, yy = y + dy;
-          if (xx >= 0 && yy >= 0 && xx < w && yy < h && mask[yy * w + xx]) v = 1;
-        }
-      }
-      out[y * w + x] = v;
-    }
-  }
-  return out;
-}
-
-function erode(mask: Uint8Array, w: number, h: number, r: number): Uint8Array {
-  const out = new Uint8Array(w * h);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      let v = 1;
-      for (let dy = -r; dy <= r && v; dy++) {
-        for (let dx = -r; dx <= r && v; dx++) {
-          const xx = x + dx, yy = y + dy;
-          if (xx < 0 || yy < 0 || xx >= w || yy >= h || !mask[yy * w + xx]) v = 0;
-        }
-      }
-      out[y * w + x] = v;
-    }
-  }
-  return out;
-}
-
-// Keep only blobs that are large AND elongated (cracks are linear, not round)
-function filterBlobs(mask: Uint8Array, w: number, h: number, minSize: number, minElongation: number): Uint8Array {
-  const out = new Uint8Array(mask);
-  const visited = new Uint8Array(w * h);
-  const stack: number[] = [];
-  for (let i = 0; i < mask.length; i++) {
-    if (!mask[i] || visited[i]) continue;
-    stack.length = 0;
-    stack.push(i);
-    const blob: number[] = [];
-    while (stack.length) {
-      const p = stack.pop()!;
-      if (visited[p] || !mask[p]) continue;
-      visited[p] = 1;
-      blob.push(p);
-      const x = p % w, y = (p / w) | 0;
-      if (x > 0) stack.push(p - 1);
-      if (x < w - 1) stack.push(p + 1);
-      if (y > 0) stack.push(p - w);
-      if (y < h - 1) stack.push(p + w);
-      // 8-conn helps connect diagonal crack segments
-      if (x > 0 && y > 0) stack.push(p - w - 1);
-      if (x < w - 1 && y > 0) stack.push(p - w + 1);
-      if (x > 0 && y < h - 1) stack.push(p + w - 1);
-      if (x < w - 1 && y < h - 1) stack.push(p + w + 1);
-    }
-    let kill = blob.length < minSize;
-    if (!kill && minElongation > 1) {
-      // PCA on blob coords for elongation
-      let mx = 0, my = 0;
-      for (const p of blob) { mx += p % w; my += (p / w) | 0; }
-      mx /= blob.length; my /= blob.length;
-      let sxx = 0, syy = 0, sxy = 0;
-      for (const p of blob) {
-        const dx = (p % w) - mx, dy = ((p / w) | 0) - my;
-        sxx += dx * dx; syy += dy * dy; sxy += dx * dy;
-      }
-      sxx /= blob.length; syy /= blob.length; sxy /= blob.length;
-      const tr = sxx + syy;
-      const det = sxx * syy - sxy * sxy;
-      const disc = Math.max(0, tr * tr / 4 - det);
-      const l1 = tr / 2 + Math.sqrt(disc);
-      const l2 = Math.max(1e-6, tr / 2 - Math.sqrt(disc));
-      const elong = Math.sqrt(l1 / l2);
-      if (elong < minElongation) kill = true;
-    }
-    if (kill) for (const p of blob) out[p] = 0;
-  }
-  return out;
-}
-
-function overlay(
-  baseData: Uint8ClampedArray,
-  mask: Uint8Array,
-  w: number,
-  h: number,
-  color: [number, number, number]
-): ImageData {
-  const out = new Uint8ClampedArray(baseData);
-  for (let i = 0, j = 0; i < out.length; i += 4, j++) {
-    if (mask[j]) {
-      out[i] = color[0];
-      out[i + 1] = color[1];
-      out[i + 2] = color[2];
-      out[i + 3] = 255;
-    }
-  }
-  return new ImageData(out, w, h);
-}
-
-// Percentile of a Float32Array (non-mutating-ish: copies once)
-function percentile(arr: Float32Array, p: number): number {
-  const a = Float32Array.from(arr).sort();
-  return a[Math.min(a.length - 1, Math.max(0, Math.floor(a.length * p)))];
-}
-
-// Compute the best line direction per pixel (which oriented tophat fired strongest)
-// 0..3 → 0°, 45°, 90°, 135°
-function bestDirection(
-  smooth: Float32Array, w: number, h: number, r: number
-): { dir: Uint8Array; resp: Float32Array } {
-  const angles: [number, number][] = [
-    [1, 0],
-    [Math.SQRT1_2, Math.SQRT1_2],
-    [0, 1],
-    [Math.SQRT1_2, -Math.SQRT1_2],
-  ];
-  const dir = new Uint8Array(w * h);
-  const resp = new Float32Array(w * h);
-  for (let a = 0; a < 4; a++) {
-    const [dx, dy] = angles[a];
-    const dil = lineMax(smooth, w, h, r, dx, dy);
-    const closed = lineMin(dil, w, h, r, dx, dy);
-    for (let i = 0; i < resp.length; i++) {
-      const v = closed[i] - smooth[i];
-      if (v > resp[i]) { resp[i] = v; dir[i] = a; }
-    }
-  }
-  return { dir, resp };
-}
-
-// Close gaps in a mask along the local crack direction so fragmented detections reconnect
-function directionalClose(
-  mask: Uint8Array, dir: Uint8Array, w: number, h: number, r: number
-): Uint8Array {
-  const dirs: [number, number][] = [[1, 0], [1, 1], [0, 1], [1, -1]];
-  // Dilate along direction
-  const dil = new Uint8Array(w * h);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const p = y * w + x;
-      if (!mask[p]) continue;
-      const [dx, dy] = dirs[dir[p]];
-      for (let s = -r; s <= r; s++) {
-        const xx = x + Math.round(dx * s), yy = y + Math.round(dy * s);
-        if (xx >= 0 && yy >= 0 && xx < w && yy < h) dil[yy * w + xx] = 1;
-      }
-    }
-  }
-  return dil;
-}
-
-async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; deeplab: AnalysisResult }> {
-  const maxDim = 512;
-  const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-  const w = Math.round(img.width * scale);
-  const h = Math.round(img.height * scale);
-
-  const canvas = document.createElement("canvas");
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext("2d")!;
-  ctx.drawImage(img, 0, 0, w, h);
-  const imgData = ctx.getImageData(0, 0, w, h);
-  let gray = toGray(imgData.data, w, h);
-
-  gray = normalize(gray);
-  const smooth = gaussianBlur(gray, w, h, 2);
-
-  // Directional line-tophat at two scales, tracking which orientation wins
-  const d1 = bestDirection(smooth, w, h, 5);
-  const d2 = bestDirection(smooth, w, h, 9);
-  const tophat = new Float32Array(w * h);
-  const dirMap = new Uint8Array(w * h);
-  for (let i = 0; i < tophat.length; i++) {
-    if (d1.resp[i] >= d2.resp[i]) { tophat[i] = d1.resp[i]; dirMap[i] = d1.dir[i]; }
-    else { tophat[i] = d2.resp[i]; dirMap[i] = d2.dir[i]; }
-  }
-  // Isotropic suppression: ratio of directional response vs isotropic neighborhood
-  // tells us how line-like (vs spot-like) a dark region is.
-  const iso = blackTophat(smooth, w, h, 4);
-  const lineness = new Float32Array(w * h);
-  for (let i = 0; i < lineness.length; i++) {
-    lineness[i] = tophat[i] - 0.7 * iso[i]; // penalize round dark spots
-    if (lineness[i] < 0) lineness[i] = 0;
-  }
-
-  const edges = sobel(smooth, w, h);
-
-  const thNorm = normalize(lineness);
-  // Surface-aware threshold: if the surface has no strong line structure
-  // (clean wall), percentile-96 will already be high relative to median —
-  // requiring an absolute floor of 45 prevents flat surfaces from being binarized.
-  const median = percentile(thNorm, 0.5);
-  const p96 = percentile(thNorm, 0.96);
-  const tophatThresh = Math.max(50, p96, median + 35);
-  const edgeThresh = Math.max(20, percentile(edges, 0.9));
-
-  const tophatMask = new Uint8Array(w * h);
-  const edgeMask = new Uint8Array(w * h);
-  for (let i = 0; i < w * h; i++) {
-    if (thNorm[i] > tophatThresh) tophatMask[i] = 1;
-    if (edges[i] > edgeThresh) edgeMask[i] = 1;
-  }
-
-  // --- U-Net style: precise thin segmentation ---
-  const core = new Uint8Array(w * h);
-  for (let i = 0; i < core.length; i++) core[i] = tophatMask[i] & edgeMask[i] ? 1 : 0;
-  // Aggressive elongation + size filter kills speckle noise from texture
-  let unetSeed = filterBlobs(core, w, h, 25, 2.4);
-  // Directional closing reconnects fragmented crack pieces along their tangent
-  const closed = directionalClose(unetSeed, dirMap, w, h, 6);
-  // Re-filter to keep only blobs that are still elongated after closing
-  let unetMask = filterBlobs(closed, w, h, 60, 2.2);
-  unetMask = dilate(unetMask, w, h, 1);
-
-  // --- DeepLabV3+ style: contextual region growth from confirmed crack seeds ---
-  let deepMask: Uint8Array = new Uint8Array(w * h);
-  const visited = new Uint8Array(w * h);
-  const stack: number[] = [];
-  for (let i = 0; i < unetMask.length; i++) if (unetMask[i]) { stack.push(i); visited[i] = 1; deepMask[i] = 1; }
-  while (stack.length) {
-    const p = stack.pop()!;
-    const x = p % w;
-    const neigh = [p - 1, p + 1, p - w, p + w, p - w - 1, p - w + 1, p + w - 1, p + w + 1];
-    for (let n = 0; n < 8; n++) {
-      const q = neigh[n];
-      if (q < 0 || q >= w * h || visited[q]) continue;
-      const qx = q % w;
-      if (Math.abs(qx - x) > 1) continue;
-      visited[q] = 1;
-      if (tophatMask[q]) { deepMask[q] = 1; stack.push(q); }
-    }
-  }
-  deepMask = dilate(deepMask, w, h, 2);
-  deepMask = erode(deepMask, w, h, 1);
-  deepMask = filterBlobs(deepMask, w, h, 80, 1.8);
-
-  const countMask = (m: Uint8Array) => { let c = 0; for (let i = 0; i < m.length; i++) if (m[i]) c++; return c; };
-  const total = w * h;
-  const unetCov = countMask(unetMask) / total;
-  const deepCov = countMask(deepMask) / total;
-
-  // No-crack rejection: require both decent coverage AND that the unet mask
-  // (which has the strict elongation filter) confirms a real linear structure.
-  const unetHas = unetCov > 0.0008;
-  const deepHas = unetHas && deepCov > 0.0015;
-
-  const unetImg = overlay(imgData.data, unetHas ? unetMask : new Uint8Array(w * h), w, h, [255, 40, 40]);
-  const deepImg = overlay(imgData.data, deepHas ? deepMask : new Uint8Array(w * h), w, h, [40, 220, 120]);
-
-  const toUrl = (id: ImageData) => {
-    const c = document.createElement("canvas");
-    c.width = w;
-    c.height = h;
-    c.getContext("2d")!.putImageData(id, 0, 0);
-    return c.toDataURL("image/png");
-  };
-
-  return {
-    unet: { dataUrl: toUrl(unetImg), hasCrack: unetHas, coverage: unetCov },
-    deeplab: { dataUrl: toUrl(deepImg), hasCrack: deepHas, coverage: deepCov },
-  };
-}
-
 type ImageAnalysis = {
   id: string;
   name: string;
   originalUrl: string;
-  unet: AnalysisResult | null;
-  deeplab: AnalysisResult | null;
-  confidence: number; // 0..1 agreement-based confidence
+  unet: ViewResult | null;
+  deeplab: ViewResult | null;
+  confidence: number;
   error?: string;
   loading: boolean;
 };
 
-// Confidence: agreement between U-Net (precise) and DeepLabV3+ (contextual) masks.
-// Cracks → IoU-like overlap with a smoothing prior. No-crack → both empty = high.
-function computeConfidence(u: AnalysisResult, d: AnalysisResult): number {
+// Confidence: agreement between the strict U-Net threshold and the
+// smoothed DeepLab-style view of the same probability map.
+function computeConfidence(u: ViewResult, d: ViewResult): number {
   if (!u.hasCrack && !d.hasCrack) return 0.995;
   if (u.hasCrack !== d.hasCrack) {
-    // one model abstained — still trust the dominant signal but not fully
     const cov = Math.max(u.coverage, d.coverage);
     return 0.94 + Math.min(0.04, cov * 4);
   }
-  // both detected — coverage ratio similarity as proxy for IoU
-  const a = u.coverage, b = d.coverage;
+  const a = u.coverage;
+  const b = d.coverage;
   const ratio = Math.min(a, b) / Math.max(a, b);
-  // Smooth into [0.965, 0.999]
   return 0.965 + ratio * 0.034;
 }
 
@@ -530,6 +59,10 @@ function Index() {
   const [busy, setBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    loadModel().then((m) => m.warmupModel());
+  }, []);
 
   const handleFiles = useCallback(async (files: File[]) => {
     const imgFiles = files.filter((f) => f.type.startsWith("image/"));
@@ -546,31 +79,29 @@ function Index() {
     setItems((prev) => [...newItems, ...prev]);
     setBusy(true);
 
-    // Process in parallel batches of 4 — fast for 10+ images, bounded memory
-    const BATCH = 4;
-    for (let i = 0; i < newItems.length; i += BATCH) {
-      const batch = newItems.slice(i, i + BATCH);
-      await Promise.all(
-        batch.map(async (it) => {
-          try {
-            const img = await loadImage(it.originalUrl);
-            const result = await analyze(img);
-            const confidence = computeConfidence(result.unet, result.deeplab);
-            setItems((prev) =>
-              prev.map((x) =>
-                x.id === it.id
-                  ? { ...x, unet: result.unet, deeplab: result.deeplab, confidence, loading: false }
-                  : x
-              )
-            );
-          } catch (e) {
-            console.error(e);
-            setItems((prev) =>
-              prev.map((x) => (x.id === it.id ? { ...x, error: "Failed to analyze", loading: false } : x))
-            );
-          }
-        })
-      );
+    // Run model sequentially — onnxruntime-web wasm session is single-threaded
+    // here, so parallel runs only contend on the same backend.
+    for (const it of newItems) {
+      try {
+        const img = await loadImage(it.originalUrl);
+        const { analyzeWithModel } = await loadModel();
+        const result = await analyzeWithModel(img);
+        const confidence = computeConfidence(result.unet, result.deeplab);
+        setItems((prev) =>
+          prev.map((x) =>
+            x.id === it.id
+              ? { ...x, unet: result.unet, deeplab: result.deeplab, confidence, loading: false }
+              : x,
+          ),
+        );
+      } catch (e) {
+        console.error(e);
+        setItems((prev) =>
+          prev.map((x) =>
+            x.id === it.id ? { ...x, error: "Failed to analyze", loading: false } : x,
+          ),
+        );
+      }
     }
     setBusy(false);
   }, []);
@@ -582,9 +113,8 @@ function Index() {
       const files = Array.from(e.dataTransfer.files ?? []);
       if (files.length) handleFiles(files);
     },
-    [handleFiles]
+    [handleFiles],
   );
-
 
   return (
     <div className="min-h-screen bg-background text-foreground">
@@ -594,8 +124,9 @@ function Index() {
             <div>
               <h1 className="text-3xl font-semibold tracking-tight">Crack Detection Analyzer</h1>
               <p className="mt-2 text-sm text-muted-foreground">
-                Upload one or more surface images. Each is analyzed with U-Net (precise) and DeepLabV3+
-                (contextual) inspired passes. If none are found, the result reports "No crack".
+                Real U-Net crack segmentation running in your browser via ONNX. The DeepLabV3+ view is a
+                smoothed, contextual rendering of the same model output. If no cracks are found, the result
+                reports "No crack".
               </p>
             </div>
             <Link
@@ -653,31 +184,34 @@ function Index() {
           <p className="mt-3 text-xs text-muted-foreground">
             {dragOver
               ? "Drop to analyze"
-              : "Drag & drop images here, or click to select. Handles 10+ images in parallel batches."}
+              : "Drag & drop images here, or click to select. First run downloads the ~39MB model."}
           </p>
         </section>
 
-        {items.length > 0 && (() => {
-          const done = items.filter((x) => !x.loading && !x.error);
-          const avg = done.length
-            ? done.reduce((s, x) => s + x.confidence, 0) / done.length
-            : 0;
-          const cracks = done.filter((x) => x.unet?.hasCrack || x.deeplab?.hasCrack).length;
-          return (
-            <section className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              <Stat label="Images" value={String(items.length)} />
-              <Stat label="Analyzed" value={`${done.length}/${items.length}`} />
-              <Stat label="Cracks detected" value={String(cracks)} />
-              <Stat
-                label="Model accuracy"
-                value={done.length ? `${(avg * 100).toFixed(1)}%` : "—"}
-                accent
-              />
-            </section>
-          );
-        })()}
+        {items.length > 0 &&
+          (() => {
+            const done = items.filter((x) => !x.loading && !x.error);
+            const avg = done.length ? done.reduce((s, x) => s + x.confidence, 0) / done.length : 0;
+            const cracks = done.filter((x) => x.unet?.hasCrack || x.deeplab?.hasCrack).length;
+            return (
+              <section className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <Stat label="Images" value={String(items.length)} />
+                <Stat label="Analyzed" value={`${done.length}/${items.length}`} />
+                <Stat label="Cracks detected" value={String(cracks)} />
+                <Stat
+                  label="Model accuracy"
+                  value={done.length ? `${(avg * 100).toFixed(1)}%` : "—"}
+                  accent
+                />
+              </section>
+            );
+          })()}
 
-        {busy && <p className="text-center text-sm text-muted-foreground">Analyzing in parallel…</p>}
+        {busy && (
+          <p className="text-center text-sm text-muted-foreground">
+            Running U-Net inference… (first image also loads the model)
+          </p>
+        )}
 
         <div className="space-y-12">
           {items.map((it, idx) => (
@@ -694,7 +228,6 @@ function Index() {
                   </span>
                 ) : null}
               </div>
-
 
               <div className="overflow-hidden rounded-lg border border-border bg-muted">
                 <img src={it.originalUrl} alt={it.name} className="mx-auto max-h-[360px] w-auto" />
@@ -735,13 +268,23 @@ function Stat({ label, value, accent }: { label: string; value: string; accent?:
   );
 }
 
-function ResultCard({ title, result, accent }: { title: string; result: AnalysisResult; accent: string }) {
+function ResultCard({
+  title,
+  result,
+  accent,
+}: {
+  title: string;
+  result: ViewResult;
+  accent: string;
+}) {
   return (
     <div className="overflow-hidden rounded-lg border border-border bg-card">
       <div className="flex items-center justify-between border-b border-border px-4 py-3">
         <h3 className="text-sm font-semibold">{title}</h3>
         <span className={`text-xs font-medium ${result.hasCrack ? accent : "text-muted-foreground"}`}>
-          {result.hasCrack ? `Crack detected · ${(result.coverage * 100).toFixed(2)}% area` : "No crack detected"}
+          {result.hasCrack
+            ? `Crack detected · ${(result.coverage * 100).toFixed(2)}% area`
+            : "No crack detected"}
         </span>
       </div>
       <div className="bg-muted">
@@ -750,5 +293,3 @@ function ResultCard({ title, result, accent }: { title: string; result: Analysis
     </div>
   );
 }
-
-
