@@ -61,7 +61,7 @@ function Index() {
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    warmupModel();
+    loadModel().then((m) => m.warmupModel());
   }, []);
 
   const handleFiles = useCallback(async (files: File[]) => {
