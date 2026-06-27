@@ -1,7 +1,7 @@
 // Real U-Net crack segmentation model (ImprovedUNet, 256x256) loaded as ONNX
 // and run client-side via onnxruntime-web.
 import * as ort from "onnxruntime-web";
-import asset from "../../public/models/unet_crack.onnx.asset.json";
+import asset from "../assets/unet_crack.onnx.asset.json";
 
 // Pin wasm artifacts to the matching CDN build so we don't need to ship them.
 ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.27.0/dist/";
