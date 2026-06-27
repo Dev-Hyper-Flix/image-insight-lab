@@ -1,6 +1,9 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { analyzeWithModel, warmupModel, type ViewResult } from "../lib/crack-model";
+import type { ViewResult } from "../lib/crack-model";
+
+// Lazy client-side import — onnxruntime-web touches `document`/wasm and can't be SSR'd.
+const loadModel = () => import("../lib/crack-model");
 
 export const Route = createFileRoute("/")({
   head: () => ({
