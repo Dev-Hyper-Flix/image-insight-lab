@@ -84,6 +84,7 @@ function Index() {
     for (const it of newItems) {
       try {
         const img = await loadImage(it.originalUrl);
+        const { analyzeWithModel } = await loadModel();
         const result = await analyzeWithModel(img);
         const confidence = computeConfidence(result.unet, result.deeplab);
         setItems((prev) =>
