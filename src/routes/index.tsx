@@ -723,11 +723,23 @@ function ResultCard({ title, result, accent }: { title: string; result: Analysis
           {result.hasCrack ? `Crack detected · ${(result.coverage * 100).toFixed(2)}% area` : "No crack detected"}
         </span>
       </div>
-      <div className="bg-muted">
-        <img src={result.dataUrl} alt={title} className="mx-auto max-h-[420px] w-auto" />
+      <div className="grid grid-cols-2 gap-px bg-border">
+        <figure className="bg-muted">
+          <img src={result.dataUrl} alt={`${title} overlay`} className="mx-auto max-h-[360px] w-auto" />
+          <figcaption className="px-3 py-2 text-[11px] uppercase tracking-wide text-muted-foreground">
+            Overlay
+          </figcaption>
+        </figure>
+        <figure className="bg-black">
+          <img src={result.maskUrl} alt={`${title} mask`} className="mx-auto max-h-[360px] w-auto" />
+          <figcaption className="bg-muted px-3 py-2 text-[11px] uppercase tracking-wide text-muted-foreground">
+            Binary mask
+          </figcaption>
+        </figure>
       </div>
     </div>
   );
 }
+
 
 
