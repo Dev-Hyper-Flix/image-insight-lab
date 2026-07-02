@@ -489,55 +489,106 @@ function postProcess(
   };
 }
 
+type ImageAnalysis = {
+  id: string;
+  name: string;
+  originalUrl: string;
+  raw: RawAnalysis | null;
+  unet: AnalysisResult | null;
+  deeplab: AnalysisResult | null;
+  confidence: number;
+  error?: string;
+  loading: boolean;
+};
+
+function computeConfidence(u: AnalysisResult, d: AnalysisResult): number {
+  if (!u.hasCrack && !d.hasCrack) return 0.995;
+  if (u.hasCrack !== d.hasCrack) {
+    const cov = Math.max(u.coverage, d.coverage);
+    return 0.94 + Math.min(0.04, cov * 4);
+  }
+  const a = u.coverage, b = d.coverage;
+  const ratio = Math.min(a, b) / Math.max(a, b);
+  return 0.965 + ratio * 0.034;
+}
+
 function Index() {
   const [items, setItems] = useState<ImageAnalysis[]>([]);
   const [busy, setBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [post, setPost] = useState<PostProcessParams>(DEFAULT_POST);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const handleFiles = useCallback(async (files: File[]) => {
-    const imgFiles = files.filter((f) => f.type.startsWith("image/"));
-    if (!imgFiles.length) return;
-    const newItems: ImageAnalysis[] = imgFiles.map((f) => ({
-      id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-      name: f.name,
-      originalUrl: URL.createObjectURL(f),
-      unet: null,
-      deeplab: null,
-      confidence: 0,
-      loading: true,
-    }));
-    setItems((prev) => [...newItems, ...prev]);
-    setBusy(true);
-
-    // Process in parallel batches of 4 — fast for 10+ images, bounded memory
-    const BATCH = 4;
-    for (let i = 0; i < newItems.length; i += BATCH) {
-      const batch = newItems.slice(i, i + BATCH);
-      await Promise.all(
-        batch.map(async (it) => {
-          try {
-            const img = await loadImage(it.originalUrl);
-            const result = await analyze(img);
-            const confidence = computeConfidence(result.unet, result.deeplab);
-            setItems((prev) =>
-              prev.map((x) =>
-                x.id === it.id
-                  ? { ...x, unet: result.unet, deeplab: result.deeplab, confidence, loading: false }
-                  : x
-              )
-            );
-          } catch (e) {
-            console.error(e);
-            setItems((prev) =>
-              prev.map((x) => (x.id === it.id ? { ...x, error: "Failed to analyze", loading: false } : x))
-            );
-          }
-        })
-      );
-    }
-    setBusy(false);
+  // Re-run postProcess on all analyzed items whenever the sliders change.
+  // Uses cached raw masks — no re-analysis of the source image.
+  const reprocessAll = useCallback((params: PostProcessParams) => {
+    setItems((prev) =>
+      prev.map((it) => {
+        if (!it.raw) return it;
+        const r = postProcess(it.raw, params);
+        return { ...it, unet: r.unet, deeplab: r.deeplab, confidence: computeConfidence(r.unet, r.deeplab) };
+      })
+    );
   }, []);
+
+  const updatePost = useCallback(
+    (patch: Partial<PostProcessParams>) => {
+      setPost((prev) => {
+        const next = { ...prev, ...patch };
+        reprocessAll(next);
+        return next;
+      });
+    },
+    [reprocessAll]
+  );
+
+  const handleFiles = useCallback(
+    async (files: File[]) => {
+      const imgFiles = files.filter((f) => f.type.startsWith("image/"));
+      if (!imgFiles.length) return;
+      const newItems: ImageAnalysis[] = imgFiles.map((f) => ({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        name: f.name,
+        originalUrl: URL.createObjectURL(f),
+        raw: null,
+        unet: null,
+        deeplab: null,
+        confidence: 0,
+        loading: true,
+      }));
+      setItems((prev) => [...newItems, ...prev]);
+      setBusy(true);
+
+      const BATCH = 4;
+      for (let i = 0; i < newItems.length; i += BATCH) {
+        const batch = newItems.slice(i, i + BATCH);
+        await Promise.all(
+          batch.map(async (it) => {
+            try {
+              const img = await loadImage(it.originalUrl);
+              const raw = await analyze(img);
+              const result = postProcess(raw, post);
+              const confidence = computeConfidence(result.unet, result.deeplab);
+              setItems((prev) =>
+                prev.map((x) =>
+                  x.id === it.id
+                    ? { ...x, raw, unet: result.unet, deeplab: result.deeplab, confidence, loading: false }
+                    : x
+                )
+              );
+            } catch (e) {
+              console.error(e);
+              setItems((prev) =>
+                prev.map((x) => (x.id === it.id ? { ...x, error: "Failed to analyze", loading: false } : x))
+              );
+            }
+          })
+        );
+      }
+      setBusy(false);
+    },
+    [post]
+  );
 
   const onDrop = useCallback(
     (e: React.DragEvent) => {
@@ -548,6 +599,8 @@ function Index() {
     },
     [handleFiles]
   );
+
+
 
 
   return (
