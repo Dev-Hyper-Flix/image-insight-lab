@@ -840,5 +840,45 @@ function ResultCard({ title, result, accent }: { title: string; result: Analysis
   );
 }
 
+function SliderCtrl({
+  label,
+  hint,
+  value,
+  min,
+  max,
+  step,
+  onChange,
+}: {
+  label: string;
+  hint: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  onChange: (v: number) => void;
+}) {
+  return (
+    <div>
+      <div className="flex items-baseline justify-between gap-2">
+        <label className="text-xs font-medium">{label}</label>
+        <span className="text-xs tabular-nums text-muted-foreground">
+          {step < 1 ? value.toFixed(1) : value}
+        </span>
+      </div>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(parseFloat(e.target.value))}
+        className="mt-2 w-full accent-primary"
+      />
+      <p className="mt-1 text-[11px] leading-tight text-muted-foreground">{hint}</p>
+    </div>
+  );
+}
+
+
 
 
