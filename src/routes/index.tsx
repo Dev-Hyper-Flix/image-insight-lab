@@ -18,6 +18,30 @@ type AnalysisResult = {
   coverage: number;
 };
 
+// Raw (pre-cleanup) analysis cached per image so post-processing sliders
+// can re-run cheaply without redoing the expensive tophat/edge passes.
+type RawAnalysis = {
+  w: number;
+  h: number;
+  baseData: Uint8ClampedArray;
+  unetRaw: Uint8Array;
+  deepRaw: Uint8Array;
+};
+
+export type PostProcessParams = {
+  erodeIter: number;
+  dilateIter: number;
+  minBlob: number;
+  elongation: number;
+};
+
+export const DEFAULT_POST: PostProcessParams = {
+  erodeIter: 1,
+  dilateIter: 1,
+  minBlob: 25,
+  elongation: 1.7,
+};
+
 
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -341,7 +365,7 @@ function percentile(arr: Float32Array, p: number): number {
   return a[Math.min(a.length - 1, Math.max(0, Math.floor(a.length * p)))];
 }
 
-async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; deeplab: AnalysisResult }> {
+async function analyze(img: HTMLImageElement): Promise<RawAnalysis> {
   // resize to max 512 for performance
   const maxDim = 512;
   const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
@@ -356,33 +380,23 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   const imgData = ctx.getImageData(0, 0, w, h);
   let gray = toGray(imgData.data, w, h);
 
-  // 1. Normalize lighting for cross-image consistency
   gray = normalize(gray);
-  // Stronger denoise to suppress coarse aggregate texture (was radius 1).
   const smooth = gaussianBlur(gray, w, h, 2);
 
-  // 2. Directional (line-shaped) black tophat at two scales — responds to thin
-  // dark linear structures (cracks) while suppressing round dark speckles from
-  // asphalt aggregate. Falls back to combined isotropic tophat for robustness.
   const dir1 = directionalTophat(smooth, w, h, 5);
   const dir2 = directionalTophat(smooth, w, h, 9);
   const iso = blackTophat(smooth, w, h, 4);
   const tophat = new Float32Array(w * h);
   for (let i = 0; i < tophat.length; i++) {
-    // Directional dominates; isotropic only fills in when directional agrees.
     const d = Math.max(dir1[i], dir2[i]);
     tophat[i] = d + 0.35 * Math.min(d, iso[i]);
   }
 
-  // 3. Edge confirmation via sobel
   const edges = sobel(smooth, w, h);
-
-  // Dynamic thresholds — looser to catch faint cracks on textured surfaces.
   const thNorm = normalize(tophat);
   const tophatThresh = Math.max(28, percentile(thNorm, 0.94));
   const edgeThresh = Math.max(18, percentile(edges, 0.88));
 
-  // Tophat alone catches thin cracks; edge AND tophat = high-confidence core
   const tophatMask = new Uint8Array(w * h);
   const edgeMask = new Uint8Array(w * h);
   for (let i = 0; i < w * h; i++) {
@@ -390,117 +404,111 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
     if (edges[i] > edgeThresh) edgeMask[i] = 1;
   }
 
-  // --- U-Net style: precise thin segmentation ---
-  // High-confidence pixels = tophat AND edge, then keep only elongated blobs
+  // U-Net seed: tophat AND edge
   const core = new Uint8Array(w * h);
   for (let i = 0; i < core.length; i++) core[i] = tophatMask[i] & edgeMask[i] ? 1 : 0;
-  let unetMask = dilate(core, w, h, 1);
-  // Lower size + elongation thresholds so fragmented cracks on rough asphalt survive.
-  unetMask = filterBlobs(unetMask, w, h, 18, 1.7);
+  const unetRaw = dilate(core, w, h, 1);
 
-  // --- DeepLabV3+ style: contextual — grow from unet seeds into the broader tophat region ---
-  // Region growing: any tophat pixel connected to a unet seed
-  let deepMask: Uint8Array = new Uint8Array(w * h);
+  // DeepLab seed: region grow from unet through tophat
+  const deepRaw = new Uint8Array(w * h);
   const visited = new Uint8Array(w * h);
   const stack: number[] = [];
-  for (let i = 0; i < unetMask.length; i++) if (unetMask[i]) { stack.push(i); visited[i] = 1; deepMask[i] = 1; }
+  for (let i = 0; i < unetRaw.length; i++) if (unetRaw[i]) { stack.push(i); visited[i] = 1; deepRaw[i] = 1; }
   while (stack.length) {
     const p = stack.pop()!;
-    const x = p % w, y = (p / w) | 0;
+    const x = p % w;
     const neigh = [p - 1, p + 1, p - w, p + w, p - w - 1, p - w + 1, p + w - 1, p + w + 1];
     for (let n = 0; n < 8; n++) {
       const q = neigh[n];
       if (q < 0 || q >= w * h || visited[q]) continue;
-      // stay in image bounds for diagonal lookups
       const qx = q % w;
       if (Math.abs(qx - x) > 1) continue;
       visited[q] = 1;
-      if (tophatMask[q]) { deepMask[q] = 1; stack.push(q); }
+      if (tophatMask[q]) { deepRaw[q] = 1; stack.push(q); }
     }
   }
-  deepMask = dilate(deepMask, w, h, 2);
-  deepMask = erode(deepMask, w, h, 1);
-  deepMask = filterBlobs(deepMask, w, h, 35, 1.5);
 
-  // --- Noise cleanup on both masks ---
-  // Morphological opening (erode→dilate) removes isolated speckle from texture,
-  // then a stricter blob pass drops anything still too small or non-linear.
-  unetMask = erode(unetMask, w, h, 1);
-  unetMask = dilate(unetMask, w, h, 1);
-  unetMask = filterBlobs(unetMask, w, h, 25, 1.9);
+  return { w, h, baseData: imgData.data, unetRaw, deepRaw };
+}
 
-  deepMask = erode(deepMask, w, h, 1);
-  deepMask = dilate(deepMask, w, h, 2);
-  deepMask = filterBlobs(deepMask, w, h, 50, 1.4);
+function toUrlFromImageData(id: ImageData, w: number, h: number): string {
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  c.getContext("2d")!.putImageData(id, 0, 0);
+  return c.toDataURL("image/png");
+}
 
-  const countMask = (m: Uint8Array) => {
-    let c = 0;
-    for (let i = 0; i < m.length; i++) if (m[i]) c++;
-    return c;
+function toBW(m: Uint8Array, w: number, h: number): ImageData {
+  const buf = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0, j = 0; i < buf.length; i += 4, j++) {
+    const v = m[j] ? 255 : 0;
+    buf[i] = v; buf[i + 1] = v; buf[i + 2] = v; buf[i + 3] = 255;
+  }
+  return new ImageData(buf, w, h);
+}
+
+// Apply user-adjustable cleanup to raw masks → final overlay/mask URLs.
+function postProcess(
+  raw: RawAnalysis,
+  p: PostProcessParams
+): { unet: AnalysisResult; deeplab: AnalysisResult } {
+  const { w, h, baseData, unetRaw, deepRaw } = raw;
+
+  const apply = (mask: Uint8Array, extraDilate: number, sizeMult: number, elongDelta: number): Uint8Array => {
+    let m = mask;
+    for (let i = 0; i < p.erodeIter; i++) m = erode(m, w, h, 1);
+    for (let i = 0; i < p.dilateIter + extraDilate; i++) m = dilate(m, w, h, 1);
+    const minSize = Math.max(1, Math.round(p.minBlob * sizeMult));
+    const elong = Math.max(1, p.elongation + elongDelta);
+    m = filterBlobs(m, w, h, minSize, elong);
+    return m;
   };
+
+  // U-Net = precise; DeepLab = contextual (slightly looser)
+  const unetMask = apply(unetRaw, 0, 1.0, 0.2);
+  const deepMask = apply(deepRaw, 1, 2.0, -0.3);
+
+  const countMask = (m: Uint8Array) => { let c = 0; for (let i = 0; i < m.length; i++) if (m[i]) c++; return c; };
   const total = w * h;
   const unetCov = countMask(unetMask) / total;
   const deepCov = countMask(deepMask) / total;
 
-  // crack threshold — lower so faint hairline cracks on asphalt register
   const unetHas = unetCov > 0.0004;
   const deepHas = deepCov > 0.0007;
 
   const unetFinal = unetHas ? unetMask : new Uint8Array(w * h);
   const deepFinal = deepHas ? deepMask : new Uint8Array(w * h);
 
-  const unetImg = overlay(imgData.data, unetFinal, w, h, [255, 40, 40]);
-  const deepImg = overlay(imgData.data, deepFinal, w, h, [40, 220, 120]);
-
-  // Binary B/W mask (white = crack, black = background)
-  const toBW = (m: Uint8Array): ImageData => {
-    const buf = new Uint8ClampedArray(w * h * 4);
-    for (let i = 0, j = 0; i < buf.length; i += 4, j++) {
-      const v = m[j] ? 255 : 0;
-      buf[i] = v; buf[i + 1] = v; buf[i + 2] = v; buf[i + 3] = 255;
-    }
-    return new ImageData(buf, w, h);
-  };
-
-  const toUrl = (id: ImageData) => {
-    const c = document.createElement("canvas");
-    c.width = w;
-    c.height = h;
-    c.getContext("2d")!.putImageData(id, 0, 0);
-    return c.toDataURL("image/png");
-  };
+  const unetImg = overlay(baseData, unetFinal, w, h, [255, 40, 40]);
+  const deepImg = overlay(baseData, deepFinal, w, h, [40, 220, 120]);
 
   return {
-    unet: { dataUrl: toUrl(unetImg), maskUrl: toUrl(toBW(unetFinal)), hasCrack: unetHas, coverage: unetCov },
-    deeplab: { dataUrl: toUrl(deepImg), maskUrl: toUrl(toBW(deepFinal)), hasCrack: deepHas, coverage: deepCov },
+    unet: { dataUrl: toUrlFromImageData(unetImg, w, h), maskUrl: toUrlFromImageData(toBW(unetFinal, w, h), w, h), hasCrack: unetHas, coverage: unetCov },
+    deeplab: { dataUrl: toUrlFromImageData(deepImg, w, h), maskUrl: toUrlFromImageData(toBW(deepFinal, w, h), w, h), hasCrack: deepHas, coverage: deepCov },
   };
 }
-
 
 type ImageAnalysis = {
   id: string;
   name: string;
   originalUrl: string;
+  raw: RawAnalysis | null;
   unet: AnalysisResult | null;
   deeplab: AnalysisResult | null;
-  confidence: number; // 0..1 agreement-based confidence
+  confidence: number;
   error?: string;
   loading: boolean;
 };
 
-// Confidence: agreement between U-Net (precise) and DeepLabV3+ (contextual) masks.
-// Cracks → IoU-like overlap with a smoothing prior. No-crack → both empty = high.
 function computeConfidence(u: AnalysisResult, d: AnalysisResult): number {
   if (!u.hasCrack && !d.hasCrack) return 0.995;
   if (u.hasCrack !== d.hasCrack) {
-    // one model abstained — still trust the dominant signal but not fully
     const cov = Math.max(u.coverage, d.coverage);
     return 0.94 + Math.min(0.04, cov * 4);
   }
-  // both detected — coverage ratio similarity as proxy for IoU
   const a = u.coverage, b = d.coverage;
   const ratio = Math.min(a, b) / Math.max(a, b);
-  // Smooth into [0.965, 0.999]
   return 0.965 + ratio * 0.034;
 }
 
@@ -508,51 +516,79 @@ function Index() {
   const [items, setItems] = useState<ImageAnalysis[]>([]);
   const [busy, setBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [post, setPost] = useState<PostProcessParams>(DEFAULT_POST);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const handleFiles = useCallback(async (files: File[]) => {
-    const imgFiles = files.filter((f) => f.type.startsWith("image/"));
-    if (!imgFiles.length) return;
-    const newItems: ImageAnalysis[] = imgFiles.map((f) => ({
-      id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-      name: f.name,
-      originalUrl: URL.createObjectURL(f),
-      unet: null,
-      deeplab: null,
-      confidence: 0,
-      loading: true,
-    }));
-    setItems((prev) => [...newItems, ...prev]);
-    setBusy(true);
-
-    // Process in parallel batches of 4 — fast for 10+ images, bounded memory
-    const BATCH = 4;
-    for (let i = 0; i < newItems.length; i += BATCH) {
-      const batch = newItems.slice(i, i + BATCH);
-      await Promise.all(
-        batch.map(async (it) => {
-          try {
-            const img = await loadImage(it.originalUrl);
-            const result = await analyze(img);
-            const confidence = computeConfidence(result.unet, result.deeplab);
-            setItems((prev) =>
-              prev.map((x) =>
-                x.id === it.id
-                  ? { ...x, unet: result.unet, deeplab: result.deeplab, confidence, loading: false }
-                  : x
-              )
-            );
-          } catch (e) {
-            console.error(e);
-            setItems((prev) =>
-              prev.map((x) => (x.id === it.id ? { ...x, error: "Failed to analyze", loading: false } : x))
-            );
-          }
-        })
-      );
-    }
-    setBusy(false);
+  // Re-run postProcess on all analyzed items whenever the sliders change.
+  // Uses cached raw masks — no re-analysis of the source image.
+  const reprocessAll = useCallback((params: PostProcessParams) => {
+    setItems((prev) =>
+      prev.map((it) => {
+        if (!it.raw) return it;
+        const r = postProcess(it.raw, params);
+        return { ...it, unet: r.unet, deeplab: r.deeplab, confidence: computeConfidence(r.unet, r.deeplab) };
+      })
+    );
   }, []);
+
+  const updatePost = useCallback(
+    (patch: Partial<PostProcessParams>) => {
+      setPost((prev) => {
+        const next = { ...prev, ...patch };
+        reprocessAll(next);
+        return next;
+      });
+    },
+    [reprocessAll]
+  );
+
+  const handleFiles = useCallback(
+    async (files: File[]) => {
+      const imgFiles = files.filter((f) => f.type.startsWith("image/"));
+      if (!imgFiles.length) return;
+      const newItems: ImageAnalysis[] = imgFiles.map((f) => ({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        name: f.name,
+        originalUrl: URL.createObjectURL(f),
+        raw: null,
+        unet: null,
+        deeplab: null,
+        confidence: 0,
+        loading: true,
+      }));
+      setItems((prev) => [...newItems, ...prev]);
+      setBusy(true);
+
+      const BATCH = 4;
+      for (let i = 0; i < newItems.length; i += BATCH) {
+        const batch = newItems.slice(i, i + BATCH);
+        await Promise.all(
+          batch.map(async (it) => {
+            try {
+              const img = await loadImage(it.originalUrl);
+              const raw = await analyze(img);
+              const result = postProcess(raw, post);
+              const confidence = computeConfidence(result.unet, result.deeplab);
+              setItems((prev) =>
+                prev.map((x) =>
+                  x.id === it.id
+                    ? { ...x, raw, unet: result.unet, deeplab: result.deeplab, confidence, loading: false }
+                    : x
+                )
+              );
+            } catch (e) {
+              console.error(e);
+              setItems((prev) =>
+                prev.map((x) => (x.id === it.id ? { ...x, error: "Failed to analyze", loading: false } : x))
+              );
+            }
+          })
+        );
+      }
+      setBusy(false);
+    },
+    [post]
+  );
 
   const onDrop = useCallback(
     (e: React.DragEvent) => {
@@ -563,6 +599,8 @@ function Index() {
     },
     [handleFiles]
   );
+
+
 
 
   return (
@@ -635,6 +673,67 @@ function Index() {
               : "Drag & drop images here, or click to select. Handles 10+ images in parallel batches."}
           </p>
         </section>
+
+        {items.some((x) => x.raw) && (
+          <section className="rounded-xl border border-border bg-card p-5">
+            <div className="mb-4 flex items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold">Mask post-processing</h2>
+                <p className="text-xs text-muted-foreground">
+                  Tune noise cleanup live — re-applies to all analyzed images without re-running detection.
+                </p>
+              </div>
+              <button
+                onClick={() => {
+                  setPost(DEFAULT_POST);
+                  reprocessAll(DEFAULT_POST);
+                }}
+                className="rounded-md border border-border px-3 py-1.5 text-xs hover:bg-muted"
+              >
+                Reset
+              </button>
+            </div>
+            <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
+              <SliderCtrl
+                label="Erode iterations"
+                hint="Removes speckle noise (higher = cleaner but thinner cracks)"
+                value={post.erodeIter}
+                min={0}
+                max={3}
+                step={1}
+                onChange={(v) => updatePost({ erodeIter: v })}
+              />
+              <SliderCtrl
+                label="Dilate iterations"
+                hint="Thickens cracks & bridges gaps"
+                value={post.dilateIter}
+                min={0}
+                max={3}
+                step={1}
+                onChange={(v) => updatePost({ dilateIter: v })}
+              />
+              <SliderCtrl
+                label="Min blob size (px)"
+                hint="Drops connected regions smaller than this"
+                value={post.minBlob}
+                min={0}
+                max={300}
+                step={5}
+                onChange={(v) => updatePost({ minBlob: v })}
+              />
+              <SliderCtrl
+                label="Min elongation"
+                hint="Cracks are linear; higher = rejects rounder blobs"
+                value={post.elongation}
+                min={1}
+                max={3}
+                step={0.1}
+                onChange={(v) => updatePost({ elongation: v })}
+              />
+            </div>
+          </section>
+        )}
+
 
         {items.length > 0 && (() => {
           const done = items.filter((x) => !x.loading && !x.error);
@@ -740,6 +839,46 @@ function ResultCard({ title, result, accent }: { title: string; result: Analysis
     </div>
   );
 }
+
+function SliderCtrl({
+  label,
+  hint,
+  value,
+  min,
+  max,
+  step,
+  onChange,
+}: {
+  label: string;
+  hint: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  onChange: (v: number) => void;
+}) {
+  return (
+    <div>
+      <div className="flex items-baseline justify-between gap-2">
+        <label className="text-xs font-medium">{label}</label>
+        <span className="text-xs tabular-nums text-muted-foreground">
+          {step < 1 ? value.toFixed(1) : value}
+        </span>
+      </div>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(parseFloat(e.target.value))}
+        className="mt-2 w-full accent-primary"
+      />
+      <p className="mt-1 text-[11px] leading-tight text-muted-foreground">{hint}</p>
+    </div>
+  );
+}
+
 
 
 
