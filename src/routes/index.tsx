@@ -12,10 +12,12 @@ export const Route = createFileRoute("/")({
 });
 
 type AnalysisResult = {
-  dataUrl: string;
+  dataUrl: string;   // original with colored overlay
+  maskUrl: string;   // black & white binary mask
   hasCrack: boolean;
   coverage: number;
 };
+
 
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
