@@ -12,10 +12,12 @@ export const Route = createFileRoute("/")({
 });
 
 type AnalysisResult = {
-  dataUrl: string;
+  dataUrl: string;   // original with colored overlay
+  maskUrl: string;   // black & white binary mask
   hasCrack: boolean;
   coverage: number;
 };
+
 
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -420,6 +422,17 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   deepMask = erode(deepMask, w, h, 1);
   deepMask = filterBlobs(deepMask, w, h, 35, 1.5);
 
+  // --- Noise cleanup on both masks ---
+  // Morphological opening (erode→dilate) removes isolated speckle from texture,
+  // then a stricter blob pass drops anything still too small or non-linear.
+  unetMask = erode(unetMask, w, h, 1);
+  unetMask = dilate(unetMask, w, h, 1);
+  unetMask = filterBlobs(unetMask, w, h, 25, 1.9);
+
+  deepMask = erode(deepMask, w, h, 1);
+  deepMask = dilate(deepMask, w, h, 2);
+  deepMask = filterBlobs(deepMask, w, h, 50, 1.4);
+
   const countMask = (m: Uint8Array) => {
     let c = 0;
     for (let i = 0; i < m.length; i++) if (m[i]) c++;
@@ -433,8 +446,21 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   const unetHas = unetCov > 0.0004;
   const deepHas = deepCov > 0.0007;
 
-  const unetImg = overlay(imgData.data, unetHas ? unetMask : new Uint8Array(w * h), w, h, [255, 40, 40]);
-  const deepImg = overlay(imgData.data, deepHas ? deepMask : new Uint8Array(w * h), w, h, [40, 220, 120]);
+  const unetFinal = unetHas ? unetMask : new Uint8Array(w * h);
+  const deepFinal = deepHas ? deepMask : new Uint8Array(w * h);
+
+  const unetImg = overlay(imgData.data, unetFinal, w, h, [255, 40, 40]);
+  const deepImg = overlay(imgData.data, deepFinal, w, h, [40, 220, 120]);
+
+  // Binary B/W mask (white = crack, black = background)
+  const toBW = (m: Uint8Array): ImageData => {
+    const buf = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0, j = 0; i < buf.length; i += 4, j++) {
+      const v = m[j] ? 255 : 0;
+      buf[i] = v; buf[i + 1] = v; buf[i + 2] = v; buf[i + 3] = 255;
+    }
+    return new ImageData(buf, w, h);
+  };
 
   const toUrl = (id: ImageData) => {
     const c = document.createElement("canvas");
@@ -445,10 +471,11 @@ async function analyze(img: HTMLImageElement): Promise<{ unet: AnalysisResult; d
   };
 
   return {
-    unet: { dataUrl: toUrl(unetImg), hasCrack: unetHas, coverage: unetCov },
-    deeplab: { dataUrl: toUrl(deepImg), hasCrack: deepHas, coverage: deepCov },
+    unet: { dataUrl: toUrl(unetImg), maskUrl: toUrl(toBW(unetFinal)), hasCrack: unetHas, coverage: unetCov },
+    deeplab: { dataUrl: toUrl(deepImg), maskUrl: toUrl(toBW(deepFinal)), hasCrack: deepHas, coverage: deepCov },
   };
 }
+
 
 type ImageAnalysis = {
   id: string;
@@ -696,11 +723,23 @@ function ResultCard({ title, result, accent }: { title: string; result: Analysis
           {result.hasCrack ? `Crack detected · ${(result.coverage * 100).toFixed(2)}% area` : "No crack detected"}
         </span>
       </div>
-      <div className="bg-muted">
-        <img src={result.dataUrl} alt={title} className="mx-auto max-h-[420px] w-auto" />
+      <div className="grid grid-cols-2 gap-px bg-border">
+        <figure className="bg-muted">
+          <img src={result.dataUrl} alt={`${title} overlay`} className="mx-auto max-h-[360px] w-auto" />
+          <figcaption className="px-3 py-2 text-[11px] uppercase tracking-wide text-muted-foreground">
+            Overlay
+          </figcaption>
+        </figure>
+        <figure className="bg-black">
+          <img src={result.maskUrl} alt={`${title} mask`} className="mx-auto max-h-[360px] w-auto" />
+          <figcaption className="bg-muted px-3 py-2 text-[11px] uppercase tracking-wide text-muted-foreground">
+            Binary mask
+          </figcaption>
+        </figure>
       </div>
     </div>
   );
 }
+
 
 
