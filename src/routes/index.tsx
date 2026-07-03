@@ -440,46 +440,45 @@ function toBW(m: Uint8Array, w: number, h: number): ImageData {
   return new ImageData(buf, w, h);
 }
 
-// Apply user-adjustable cleanup to raw masks → final overlay/mask URLs.
+// Apply user-adjustable filter pipeline to raw masks → final overlay/mask URLs.
 function postProcess(
   raw: RawAnalysis,
-  p: PostProcessParams
+  filters: FilterState
 ): { unet: AnalysisResult; deeplab: AnalysisResult } {
-  const { w, h, baseData, unetRaw, deepRaw } = raw;
-
-  const apply = (mask: Uint8Array, extraDilate: number, sizeMult: number, elongDelta: number): Uint8Array => {
-    let m = mask;
-    for (let i = 0; i < p.erodeIter; i++) m = erode(m, w, h, 1);
-    for (let i = 0; i < p.dilateIter + extraDilate; i++) m = dilate(m, w, h, 1);
-    const minSize = Math.max(1, Math.round(p.minBlob * sizeMult));
-    const elong = Math.max(1, p.elongation + elongDelta);
-    m = filterBlobs(m, w, h, minSize, elong);
-    return m;
-  };
-
-  // U-Net = precise; DeepLab = contextual (slightly looser)
-  const unetMask = apply(unetRaw, 0, 1.0, 0.2);
-  const deepMask = apply(deepRaw, 1, 2.0, -0.3);
+  const { w, h, baseData, gray, unetRaw, deepRaw } = raw;
 
   const countMask = (m: Uint8Array) => { let c = 0; for (let i = 0; i < m.length; i++) if (m[i]) c++; return c; };
   const total = w * h;
-  const unetCov = countMask(unetMask) / total;
-  const deepCov = countMask(deepMask) / total;
 
+  // First pass to get provisional coverage → confidence for the confidence gate
+  const provUnet = applyPipeline({ gray, w, h, modelMask: unetRaw }, { ...filters, confidence: { ...filters.confidence, enabled: false } }, 1);
+  const provDeep = applyPipeline({ gray, w, h, modelMask: deepRaw }, { ...filters, confidence: { ...filters.confidence, enabled: false } }, 1);
+  const provUCov = countMask(provUnet.mask) / total;
+  const provDCov = countMask(provDeep.mask) / total;
+  const provUHas = provUCov > 0.0004;
+  const provDHas = provDCov > 0.0007;
+  const provConf = computeConfidence(
+    { dataUrl: "", maskUrl: "", hasCrack: provUHas, coverage: provUCov },
+    { dataUrl: "", maskUrl: "", hasCrack: provDHas, coverage: provDCov },
+  );
+
+  const unetOut = applyPipeline({ gray, w, h, modelMask: unetRaw }, filters, provConf);
+  const deepOut = applyPipeline({ gray, w, h, modelMask: deepRaw }, filters, provConf);
+
+  const unetCov = countMask(unetOut.mask) / total;
+  const deepCov = countMask(deepOut.mask) / total;
   const unetHas = unetCov > 0.0004;
   const deepHas = deepCov > 0.0007;
 
-  const unetFinal = unetHas ? unetMask : new Uint8Array(w * h);
-  const deepFinal = deepHas ? deepMask : new Uint8Array(w * h);
-
-  const unetImg = overlay(baseData, unetFinal, w, h, [255, 40, 40]);
-  const deepImg = overlay(baseData, deepFinal, w, h, [40, 220, 120]);
+  const unetImg = overlay(baseData, unetOut.mask, w, h, [255, 40, 40]);
+  const deepImg = overlay(baseData, deepOut.mask, w, h, [40, 220, 120]);
 
   return {
-    unet: { dataUrl: toUrlFromImageData(unetImg, w, h), maskUrl: toUrlFromImageData(toBW(unetFinal, w, h), w, h), hasCrack: unetHas, coverage: unetCov },
-    deeplab: { dataUrl: toUrlFromImageData(deepImg, w, h), maskUrl: toUrlFromImageData(toBW(deepFinal, w, h), w, h), hasCrack: deepHas, coverage: deepCov },
+    unet:    { dataUrl: toUrlFromImageData(unetImg, w, h), maskUrl: toUrlFromImageData(toBW(unetOut.mask, w, h), w, h), hasCrack: unetHas, coverage: unetCov },
+    deeplab: { dataUrl: toUrlFromImageData(deepImg, w, h), maskUrl: toUrlFromImageData(toBW(deepOut.mask, w, h), w, h), hasCrack: deepHas, coverage: deepCov },
   };
 }
+
 
 type ImageAnalysis = {
   id: string;
