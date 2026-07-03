@@ -555,7 +555,7 @@ function Index() {
             try {
               const img = await loadImage(it.originalUrl);
               const raw = await analyze(img);
-              const result = postProcess(raw, post);
+              const result = postProcess(raw, filters);
               const confidence = computeConfidence(result.unet, result.deeplab);
               setItems((prev) =>
                 prev.map((x) =>
@@ -575,7 +575,8 @@ function Index() {
       }
       setBusy(false);
     },
-    [post]
+    [filters]
+
   );
 
   const onDrop = useCallback(
