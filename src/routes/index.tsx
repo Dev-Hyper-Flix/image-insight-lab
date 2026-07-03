@@ -664,64 +664,9 @@ function Index() {
         </section>
 
         {items.some((x) => x.raw) && (
-          <section className="rounded-xl border border-border bg-card p-5">
-            <div className="mb-4 flex items-center justify-between gap-3">
-              <div>
-                <h2 className="text-sm font-semibold">Mask post-processing</h2>
-                <p className="text-xs text-muted-foreground">
-                  Tune noise cleanup live — re-applies to all analyzed images without re-running detection.
-                </p>
-              </div>
-              <button
-                onClick={() => {
-                  setPost(DEFAULT_POST);
-                  reprocessAll(DEFAULT_POST);
-                }}
-                className="rounded-md border border-border px-3 py-1.5 text-xs hover:bg-muted"
-              >
-                Reset
-              </button>
-            </div>
-            <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
-              <SliderCtrl
-                label="Erode iterations"
-                hint="Removes speckle noise (higher = cleaner but thinner cracks)"
-                value={post.erodeIter}
-                min={0}
-                max={3}
-                step={1}
-                onChange={(v) => updatePost({ erodeIter: v })}
-              />
-              <SliderCtrl
-                label="Dilate iterations"
-                hint="Thickens cracks & bridges gaps"
-                value={post.dilateIter}
-                min={0}
-                max={3}
-                step={1}
-                onChange={(v) => updatePost({ dilateIter: v })}
-              />
-              <SliderCtrl
-                label="Min blob size (px)"
-                hint="Drops connected regions smaller than this"
-                value={post.minBlob}
-                min={0}
-                max={300}
-                step={5}
-                onChange={(v) => updatePost({ minBlob: v })}
-              />
-              <SliderCtrl
-                label="Min elongation"
-                hint="Cracks are linear; higher = rejects rounder blobs"
-                value={post.elongation}
-                min={1}
-                max={3}
-                step={0.1}
-                onChange={(v) => updatePost({ elongation: v })}
-              />
-            </div>
-          </section>
+          <FilterPanel state={filters} onChange={updateFilters} />
         )}
+
 
 
         {items.length > 0 && (() => {
