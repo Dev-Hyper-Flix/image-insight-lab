@@ -1,5 +1,8 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useCallback, useRef, useState } from "react";
+import { FilterPanel } from "@/components/FilterPanel";
+import { applyPipeline, DEFAULT_FILTERS, type FilterState } from "@/lib/filters";
+
 
 export const Route = createFileRoute("/")({
   head: () => ({
