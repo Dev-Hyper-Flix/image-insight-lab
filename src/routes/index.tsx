@@ -420,7 +420,7 @@ async function analyze(img: HTMLImageElement): Promise<RawAnalysis> {
     }
   }
 
-  return { w, h, baseData: imgData.data, unetRaw, deepRaw };
+  return { w, h, baseData: imgData.data, gray, unetRaw, deepRaw };
 }
 
 function toUrlFromImageData(id: ImageData, w: number, h: number): string {
