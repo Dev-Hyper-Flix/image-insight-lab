@@ -507,31 +507,28 @@ function Index() {
   const [items, setItems] = useState<ImageAnalysis[]>([]);
   const [busy, setBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
-  const [post, setPost] = useState<PostProcessParams>(DEFAULT_POST);
+  const [filters, setFilters] = useState<FilterState>(DEFAULT_FILTERS);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  // Re-run postProcess on all analyzed items whenever the sliders change.
-  // Uses cached raw masks — no re-analysis of the source image.
-  const reprocessAll = useCallback((params: PostProcessParams) => {
+  // Re-run postProcess on all analyzed items whenever the filter state changes.
+  const reprocessAll = useCallback((f: FilterState) => {
     setItems((prev) =>
       prev.map((it) => {
         if (!it.raw) return it;
-        const r = postProcess(it.raw, params);
+        const r = postProcess(it.raw, f);
         return { ...it, unet: r.unet, deeplab: r.deeplab, confidence: computeConfidence(r.unet, r.deeplab) };
       })
     );
   }, []);
 
-  const updatePost = useCallback(
-    (patch: Partial<PostProcessParams>) => {
-      setPost((prev) => {
-        const next = { ...prev, ...patch };
-        reprocessAll(next);
-        return next;
-      });
+  const updateFilters = useCallback(
+    (next: FilterState) => {
+      setFilters(next);
+      reprocessAll(next);
     },
     [reprocessAll]
   );
+
 
   const handleFiles = useCallback(
     async (files: File[]) => {
