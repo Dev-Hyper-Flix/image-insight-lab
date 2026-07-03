@@ -21,29 +21,18 @@ type AnalysisResult = {
   coverage: number;
 };
 
-// Raw (pre-cleanup) analysis cached per image so post-processing sliders
+// Raw (pre-cleanup) analysis cached per image so the filter pipeline
 // can re-run cheaply without redoing the expensive tophat/edge passes.
 type RawAnalysis = {
   w: number;
   h: number;
   baseData: Uint8ClampedArray;
+  gray: Float32Array;
   unetRaw: Uint8Array;
   deepRaw: Uint8Array;
 };
 
-export type PostProcessParams = {
-  erodeIter: number;
-  dilateIter: number;
-  minBlob: number;
-  elongation: number;
-};
 
-export const DEFAULT_POST: PostProcessParams = {
-  erodeIter: 1,
-  dilateIter: 1,
-  minBlob: 25,
-  elongation: 1.7,
-};
 
 
 function loadImage(src: string): Promise<HTMLImageElement> {
