@@ -1,5 +1,8 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useCallback, useRef, useState } from "react";
+import { FilterPanel } from "@/components/FilterPanel";
+import { applyPipeline, DEFAULT_FILTERS, type FilterState } from "@/lib/filters";
+
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -18,29 +21,18 @@ type AnalysisResult = {
   coverage: number;
 };
 
-// Raw (pre-cleanup) analysis cached per image so post-processing sliders
+// Raw (pre-cleanup) analysis cached per image so the filter pipeline
 // can re-run cheaply without redoing the expensive tophat/edge passes.
 type RawAnalysis = {
   w: number;
   h: number;
   baseData: Uint8ClampedArray;
+  gray: Float32Array;
   unetRaw: Uint8Array;
   deepRaw: Uint8Array;
 };
 
-export type PostProcessParams = {
-  erodeIter: number;
-  dilateIter: number;
-  minBlob: number;
-  elongation: number;
-};
 
-export const DEFAULT_POST: PostProcessParams = {
-  erodeIter: 1,
-  dilateIter: 1,
-  minBlob: 25,
-  elongation: 1.7,
-};
 
 
 function loadImage(src: string): Promise<HTMLImageElement> {
@@ -428,7 +420,7 @@ async function analyze(img: HTMLImageElement): Promise<RawAnalysis> {
     }
   }
 
-  return { w, h, baseData: imgData.data, unetRaw, deepRaw };
+  return { w, h, baseData: imgData.data, gray, unetRaw, deepRaw };
 }
 
 function toUrlFromImageData(id: ImageData, w: number, h: number): string {
@@ -448,46 +440,45 @@ function toBW(m: Uint8Array, w: number, h: number): ImageData {
   return new ImageData(buf, w, h);
 }
 
-// Apply user-adjustable cleanup to raw masks → final overlay/mask URLs.
+// Apply user-adjustable filter pipeline to raw masks → final overlay/mask URLs.
 function postProcess(
   raw: RawAnalysis,
-  p: PostProcessParams
+  filters: FilterState
 ): { unet: AnalysisResult; deeplab: AnalysisResult } {
-  const { w, h, baseData, unetRaw, deepRaw } = raw;
-
-  const apply = (mask: Uint8Array, extraDilate: number, sizeMult: number, elongDelta: number): Uint8Array => {
-    let m = mask;
-    for (let i = 0; i < p.erodeIter; i++) m = erode(m, w, h, 1);
-    for (let i = 0; i < p.dilateIter + extraDilate; i++) m = dilate(m, w, h, 1);
-    const minSize = Math.max(1, Math.round(p.minBlob * sizeMult));
-    const elong = Math.max(1, p.elongation + elongDelta);
-    m = filterBlobs(m, w, h, minSize, elong);
-    return m;
-  };
-
-  // U-Net = precise; DeepLab = contextual (slightly looser)
-  const unetMask = apply(unetRaw, 0, 1.0, 0.2);
-  const deepMask = apply(deepRaw, 1, 2.0, -0.3);
+  const { w, h, baseData, gray, unetRaw, deepRaw } = raw;
 
   const countMask = (m: Uint8Array) => { let c = 0; for (let i = 0; i < m.length; i++) if (m[i]) c++; return c; };
   const total = w * h;
-  const unetCov = countMask(unetMask) / total;
-  const deepCov = countMask(deepMask) / total;
 
+  // First pass to get provisional coverage → confidence for the confidence gate
+  const provUnet = applyPipeline({ gray, w, h, modelMask: unetRaw }, { ...filters, confidence: { ...filters.confidence, enabled: false } }, 1);
+  const provDeep = applyPipeline({ gray, w, h, modelMask: deepRaw }, { ...filters, confidence: { ...filters.confidence, enabled: false } }, 1);
+  const provUCov = countMask(provUnet.mask) / total;
+  const provDCov = countMask(provDeep.mask) / total;
+  const provUHas = provUCov > 0.0004;
+  const provDHas = provDCov > 0.0007;
+  const provConf = computeConfidence(
+    { dataUrl: "", maskUrl: "", hasCrack: provUHas, coverage: provUCov },
+    { dataUrl: "", maskUrl: "", hasCrack: provDHas, coverage: provDCov },
+  );
+
+  const unetOut = applyPipeline({ gray, w, h, modelMask: unetRaw }, filters, provConf);
+  const deepOut = applyPipeline({ gray, w, h, modelMask: deepRaw }, filters, provConf);
+
+  const unetCov = countMask(unetOut.mask) / total;
+  const deepCov = countMask(deepOut.mask) / total;
   const unetHas = unetCov > 0.0004;
   const deepHas = deepCov > 0.0007;
 
-  const unetFinal = unetHas ? unetMask : new Uint8Array(w * h);
-  const deepFinal = deepHas ? deepMask : new Uint8Array(w * h);
-
-  const unetImg = overlay(baseData, unetFinal, w, h, [255, 40, 40]);
-  const deepImg = overlay(baseData, deepFinal, w, h, [40, 220, 120]);
+  const unetImg = overlay(baseData, unetOut.mask, w, h, [255, 40, 40]);
+  const deepImg = overlay(baseData, deepOut.mask, w, h, [40, 220, 120]);
 
   return {
-    unet: { dataUrl: toUrlFromImageData(unetImg, w, h), maskUrl: toUrlFromImageData(toBW(unetFinal, w, h), w, h), hasCrack: unetHas, coverage: unetCov },
-    deeplab: { dataUrl: toUrlFromImageData(deepImg, w, h), maskUrl: toUrlFromImageData(toBW(deepFinal, w, h), w, h), hasCrack: deepHas, coverage: deepCov },
+    unet:    { dataUrl: toUrlFromImageData(unetImg, w, h), maskUrl: toUrlFromImageData(toBW(unetOut.mask, w, h), w, h), hasCrack: unetHas, coverage: unetCov },
+    deeplab: { dataUrl: toUrlFromImageData(deepImg, w, h), maskUrl: toUrlFromImageData(toBW(deepOut.mask, w, h), w, h), hasCrack: deepHas, coverage: deepCov },
   };
 }
+
 
 type ImageAnalysis = {
   id: string;
@@ -516,31 +507,28 @@ function Index() {
   const [items, setItems] = useState<ImageAnalysis[]>([]);
   const [busy, setBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
-  const [post, setPost] = useState<PostProcessParams>(DEFAULT_POST);
+  const [filters, setFilters] = useState<FilterState>(DEFAULT_FILTERS);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  // Re-run postProcess on all analyzed items whenever the sliders change.
-  // Uses cached raw masks — no re-analysis of the source image.
-  const reprocessAll = useCallback((params: PostProcessParams) => {
+  // Re-run postProcess on all analyzed items whenever the filter state changes.
+  const reprocessAll = useCallback((f: FilterState) => {
     setItems((prev) =>
       prev.map((it) => {
         if (!it.raw) return it;
-        const r = postProcess(it.raw, params);
+        const r = postProcess(it.raw, f);
         return { ...it, unet: r.unet, deeplab: r.deeplab, confidence: computeConfidence(r.unet, r.deeplab) };
       })
     );
   }, []);
 
-  const updatePost = useCallback(
-    (patch: Partial<PostProcessParams>) => {
-      setPost((prev) => {
-        const next = { ...prev, ...patch };
-        reprocessAll(next);
-        return next;
-      });
+  const updateFilters = useCallback(
+    (next: FilterState) => {
+      setFilters(next);
+      reprocessAll(next);
     },
     [reprocessAll]
   );
+
 
   const handleFiles = useCallback(
     async (files: File[]) => {
@@ -567,7 +555,7 @@ function Index() {
             try {
               const img = await loadImage(it.originalUrl);
               const raw = await analyze(img);
-              const result = postProcess(raw, post);
+              const result = postProcess(raw, filters);
               const confidence = computeConfidence(result.unet, result.deeplab);
               setItems((prev) =>
                 prev.map((x) =>
@@ -587,7 +575,8 @@ function Index() {
       }
       setBusy(false);
     },
-    [post]
+    [filters]
+
   );
 
   const onDrop = useCallback(
@@ -675,64 +664,9 @@ function Index() {
         </section>
 
         {items.some((x) => x.raw) && (
-          <section className="rounded-xl border border-border bg-card p-5">
-            <div className="mb-4 flex items-center justify-between gap-3">
-              <div>
-                <h2 className="text-sm font-semibold">Mask post-processing</h2>
-                <p className="text-xs text-muted-foreground">
-                  Tune noise cleanup live — re-applies to all analyzed images without re-running detection.
-                </p>
-              </div>
-              <button
-                onClick={() => {
-                  setPost(DEFAULT_POST);
-                  reprocessAll(DEFAULT_POST);
-                }}
-                className="rounded-md border border-border px-3 py-1.5 text-xs hover:bg-muted"
-              >
-                Reset
-              </button>
-            </div>
-            <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
-              <SliderCtrl
-                label="Erode iterations"
-                hint="Removes speckle noise (higher = cleaner but thinner cracks)"
-                value={post.erodeIter}
-                min={0}
-                max={3}
-                step={1}
-                onChange={(v) => updatePost({ erodeIter: v })}
-              />
-              <SliderCtrl
-                label="Dilate iterations"
-                hint="Thickens cracks & bridges gaps"
-                value={post.dilateIter}
-                min={0}
-                max={3}
-                step={1}
-                onChange={(v) => updatePost({ dilateIter: v })}
-              />
-              <SliderCtrl
-                label="Min blob size (px)"
-                hint="Drops connected regions smaller than this"
-                value={post.minBlob}
-                min={0}
-                max={300}
-                step={5}
-                onChange={(v) => updatePost({ minBlob: v })}
-              />
-              <SliderCtrl
-                label="Min elongation"
-                hint="Cracks are linear; higher = rejects rounder blobs"
-                value={post.elongation}
-                min={1}
-                max={3}
-                step={0.1}
-                onChange={(v) => updatePost({ elongation: v })}
-              />
-            </div>
-          </section>
+          <FilterPanel state={filters} onChange={updateFilters} />
         )}
+
 
 
         {items.length > 0 && (() => {
