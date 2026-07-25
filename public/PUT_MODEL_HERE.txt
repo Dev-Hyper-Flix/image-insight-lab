@@ -1,0 +1,15 @@
+Put the real `unet_crack.onnx` weights file in this folder (public/unet_crack.onnx).
+
+Why: src/lib/crack-model.ts requests the model from "/unet_crack.onnx" by
+default. Vite serves everything in `public/` from the site root as-is, so a
+file at public/unet_crack.onnx becomes available at that URL automatically —
+no import or build config needed.
+
+If you host the weights elsewhere (e.g. a CDN or object storage bucket),
+skip this file entirely and instead create a `.env` file in the project root
+containing:
+
+    VITE_MODEL_URL=https://your-host.example.com/path/to/unet_crack.onnx
+
+Once the real .onnx file is in place (here or via VITE_MODEL_URL), delete
+this placeholder text file — it's just a note, not a real model.
